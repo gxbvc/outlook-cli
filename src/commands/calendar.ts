@@ -20,6 +20,25 @@ export function forwardEventRequest(addresses: string[], comment?: string) {
   return { toRecipients, comment: withFooterText(comment) };
 }
 
+// ---- Respond to an invite ----
+export const RESPONSE_ENDPOINTS: Record<string, string> = {
+  accept: "accept",
+  decline: "decline",
+  tentative: "tentativelyAccept",
+};
+export const MAX_RESPOND_COMMENT = 2000;
+
+export class RespondError extends Error {
+  code: string;
+  constructor(message: string, code: string) { super(message); this.code = code; }
+}
+
+// Body of POST /me/events/{id}/accept|decline|tentativelyAccept. With notify the organizer gets an email, and the
+// comment ends with the agent footer like every other email. Without notify nothing is mailed and the comment is kept as typed.
+export function respondRequest(comment: string | undefined, notify: boolean) {
+  return { comment: notify ? withFooterText(comment) : (comment ?? ""), sendResponse: notify };
+}
+
 function parseAttendees(csv?: string, type: "required" | "optional" | "resource" = "required") {
   if (!csv) return undefined;
   return csv
@@ -506,6 +525,57 @@ export function registerCalendar(program: Command) {
         }));
         out({ message: "Event cancelled" });
       } catch (e: any) { err(e.message, failCode(e, "CANCEL_FAILED")); }
+    });
+
+  calendar
+    .command("respond")
+    .description("Answer a meeting invite: accept, decline or tentative. A SEND: Graph emails the organizer unless --no-notify. " +
+      "Refused when you organize the event. Logged in the send log (calendar_respond; no comment text)")
+    .option("--id <id>", "Event ID (an occurrence ID answers one instance)")
+    .option("--response <response>", "accept, decline or tentative")
+    .option("--comment <text>", `Note to the organizer (max ${MAX_RESPOND_COMMENT} characters; the agent footer is added)`)
+    .option("--no-notify", "Record the answer without emailing the organizer")
+    .action(async (opts) => {
+      try {
+        if (!opts.id || !String(opts.id).trim()) throw new RespondError("--id is required", "MISSING_ID");
+        const response = String(opts.response ?? "").trim().toLowerCase();
+        if (!response) throw new RespondError("--response is required: accept, decline or tentative", "MISSING_RESPONSE");
+        const endpoint = RESPONSE_ENDPOINTS[response];
+        if (!endpoint) throw new RespondError(`--response "${opts.response}" is not valid: use accept, decline or tentative`, "INVALID_RESPONSE");
+        if (opts.comment !== undefined && String(opts.comment).length > MAX_RESPOND_COMMENT) {
+          throw new RespondError(`--comment is ${String(opts.comment).length} characters; the limit is ${MAX_RESPOND_COMMENT}`, "COMMENT_TOO_LONG");
+        }
+        const notify = opts.notify !== false;
+
+        // Read first (not a send): the organizer cannot answer their own meeting, and the log needs the organizer and subject.
+        let event: any;
+        try {
+          event = await graphRequest(`/me/events/${opts.id}?$select=subject,organizer,isOrganizer`);
+        } catch (e: any) {
+          throw new RespondError(`Could not read the event (${e.message}); nothing was sent`, "GET_FAILED");
+        }
+        if (event?.isOrganizer === true) {
+          throw new RespondError("You organize this event, so you cannot accept, decline or tentatively accept it. Nothing was sent. Use calendar update or calendar cancel instead", "IS_ORGANIZER");
+        }
+        const organizer = event?.organizer?.emailAddress?.address;
+
+        const body = respondRequest(opts.comment, notify);
+        await loggedSend({
+          kind: "calendar_respond",
+          to: organizer ? [organizer] : null,
+          cc: [], bcc: [],
+          subject: typeof event?.subject === "string" ? event.subject : null,
+          subjectNote: "event had no subject",
+          event_id: opts.id,
+          response,
+          notify,
+          note: notify ? "to = organizer, who gets the response email" : "--no-notify: nobody is emailed; to = organizer of the event",
+        }, () => graphRequest(`/me/events/${opts.id}/${endpoint}`, { method: "POST", body: JSON.stringify(body) }));
+        out({ message: notify ? "Response sent to the organizer" : "Response recorded; organizer not emailed", id: opts.id, response, notify, organizer: organizer ?? null });
+      } catch (e: any) {
+        if (e instanceof RespondError) err(e.message, e.code);
+        err(e.message, failCode(e, "RESPOND_FAILED"));
+      }
     });
 
   calendar

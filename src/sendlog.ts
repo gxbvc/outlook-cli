@@ -15,7 +15,8 @@ import { loadTokens } from "./auth.js";
 
 export type SendKind =
   | "send" | "reply" | "reply_all" | "forward" | "draft_send" | "draft_send_scheduled"
-  | "event_create" | "event_update" | "event_cancel" | "event_delete" | "event_forward";
+  | "event_create" | "event_update" | "event_cancel" | "event_delete" | "event_forward"
+  | "calendar_respond";
 
 export interface SendInfo {
   kind: SendKind;
@@ -29,6 +30,8 @@ export interface SendInfo {
   message_id?: string;           // the message replied to / forwarded / the draft sent
   event_id?: string;
   note?: string;                 // fixed text from the code (never user input)
+  response?: string;             // calendar_respond: accept | decline | tentative
+  notify?: boolean;              // calendar_respond: true when Graph mails the organizer
 }
 
 export class SendLogError extends Error {
@@ -188,6 +191,8 @@ export async function loggedSend<T>(info: SendInfo, call: () => Promise<T>): Pro
   if (attempt.subject_sha8 === null) attempt.subject_note = info.subjectNote || "subject not known before the send";
   if (info.message_id) attempt.message_id = info.message_id;
   if (info.event_id) attempt.event_id = info.event_id;
+  if (info.response) attempt.response = info.response;
+  if (info.notify !== undefined) attempt.notify = info.notify;
   if (info.note) attempt.note = info.note;
   attempt.caller = callerInfo();
 

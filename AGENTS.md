@@ -62,6 +62,8 @@ outlook-cli calendar delete --id EVENT_ID              # NOT silent when you org
 outlook-cli calendar cancel --id EVENT_ID [--comment "..."]  # Organizer only; sends cancellation to attendees. Occurrence ID cancels one instance
 outlook-cli calendar forward --id EVENT_ID --to "a@example.test,c@example.test" [--comment "..."]  # Graph /forward: SENDS the invite now (organizer is told); comment gets the agent footer; occurrence ID forwards one instance. A send: needs approval like any email
 
+outlook-cli calendar respond --id EVENT_ID --response accept|decline|tentative [--comment "..."] [--no-notify]  # Graph /accept, /decline, /tentativelyAccept. A SEND: emails the organizer unless --no-notify. Reads the event first; refused when you organize it (IS_ORGANIZER), on a bad --response, a missing --id, or a comment over 2000 characters. The comment gets the agent footer when notifying. Logged as calendar_respond (comment text never logged). Occurrence ID answers one instance
+
 # Teams meetings and transcripts (take --join-url or --event-id from calendar list)
 outlook-cli meetings get --event-id EVENT_ID          # The onlineMeeting behind the event
 outlook-cli meetings transcripts --event-id EVENT_ID  # List transcripts (one per time transcription started)
@@ -95,12 +97,12 @@ outlook-cli files sync LOCAL_DIR PATH [--drive me|shared] --dry-run|--apply  # m
 
 ## Send log
 
-Every command that makes Graph send mail writes to a local log first: `emails send`, `emails reply` (all forms), `emails forward`, `drafts send` (also `--at`), `calendar create` with attendees, `calendar update`, `calendar cancel`, `calendar delete` and `calendar forward`. Drafts that are only created or updated are not logged.
+Every command that makes Graph send mail writes to a local log first: `emails send`, `emails reply` (all forms), `emails forward`, `drafts send` (also `--at`), `calendar create` with attendees, `calendar update`, `calendar cancel`, `calendar delete`, `calendar forward` and `calendar respond`. Drafts that are only created or updated are not logged.
 
 - Path: `~/.local/state/outlook-cli/sends.jsonl`. Set `OUTLOOK_CLI_SEND_LOG` to another absolute path to move it.
 - Folder mode 0700, file mode 0600, append only. If the file is a symlink, if the file is wider than 0600 or the folder wider than 0700, or if the line cannot be written, the command sends nothing and exits non-zero with code `SEND_LOG_FAILED`.
 - Two lines per send, joined by `send_id`: `phase: "attempt"` before the Graph call, then `phase: "result"` with `ok` and the HTTP `status` on failure.
-- Attempt fields: `ts` (UTC), `kind` (`send`, `reply`, `reply_all`, `forward`, `draft_send`, `draft_send_scheduled`, `event_create`, `event_update`, `event_cancel`, `event_delete`, `event_forward`), `from` (the mailbox used), `to`, `cc`, `bcc` (lower-case addresses; `null` when Graph picks them and the CLI does not know them), `subject_sha8` (first 8 hex of sha256 of the exact subject; `null` with `subject_note` when the subject is not known), `message_id` or `event_id`, `note`, and `caller` (`herdr_tab_id`, `herdr_pane_id`, `herdr_workspace_id` when set, else `parent_process`; `launchd_label` from `XPC_SERVICE_NAME` when set; `cwd` basename).
+- Attempt fields: `ts` (UTC), `kind` (`send`, `reply`, `reply_all`, `forward`, `draft_send`, `draft_send_scheduled`, `event_create`, `event_update`, `event_cancel`, `event_delete`, `event_forward`, `calendar_respond`), `from` (the mailbox used), `to`, `cc`, `bcc` (lower-case addresses; `null` when Graph picks them and the CLI does not know them), `subject_sha8` (first 8 hex of sha256 of the exact subject; `null` with `subject_note` when the subject is not known), `message_id` or `event_id`, `response` and `notify` (calendar_respond only), `note`, and `caller` (`herdr_tab_id`, `herdr_pane_id`, `herdr_workspace_id` when set, else `parent_process`; `launchd_label` from `XPC_SERVICE_NAME` when set; `cwd` basename).
 - Never logged: subject text, body, comments, attachment names or contents, tokens.
 
 Find who sent a subject: `grep "$(printf %s 'Exact subject' | shasum -a 256 | cut -c1-8)" ~/.local/state/outlook-cli/sends.jsonl`

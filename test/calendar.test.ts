@@ -1,7 +1,8 @@
 import { test, beforeEach, after } from "node:test";
 import assert from "node:assert/strict";
 import { Command } from "commander";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, existsSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -251,6 +252,145 @@ test("update without attendee flags does not read the event and patches only the
   await run("update", "--id", "EVT1", "--subject", "New title");
   assert.deepEqual(calls.map((c) => `${c.method} ${c.path}`), ["PATCH /me/events/EVT1"]);
   assert.deepEqual(calls[0].body, { subject: "New title" });
+});
+
+// ---- calendar respond ----
+const inviteEvent = () => ({
+  subject: "Planning call",
+  isOrganizer: false,
+  organizer: { emailAddress: { name: "Org", address: "Org@Other.example.test" } },
+});
+const posts = () => calls.filter((c) => c.method === "POST");
+const readLog = (p: string) => (existsSync(p) ? readFileSync(p, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
+function freshLog(): string {
+  const p = join(mkdtempSync(join(tmpdir(), "olsl-respond-")), "sends.jsonl");
+  process.env.OUTLOOK_CLI_SEND_LOG = p;
+  return p;
+}
+
+for (const [flag, endpoint] of [["accept", "accept"], ["decline", "decline"], ["tentative", "tentativelyAccept"]] as const) {
+  test(`respond --response ${flag} POSTs /${endpoint} with comment and sendResponse true`, async () => {
+    freshLog();
+    serveEvent(inviteEvent());
+    await run("respond", "--id", "EVT1", "--response", flag, "--comment", "See you there");
+    assert.equal(posts().length, 1);
+    assert.equal(posts()[0].path, `/me/events/EVT1/${endpoint}`);
+    assert.equal(posts()[0].body.sendResponse, true);
+    assert.ok(posts()[0].body.comment.startsWith("See you there"));
+    assert.ok(posts()[0].body.comment.endsWith("Sent from my agent \u{1F916}"));
+    const result = JSON.parse(lines[0]);
+    assert.equal(result.ok, true);
+    assert.equal(result.data.response, flag);
+    assert.equal(result.data.organizer, "Org@Other.example.test");
+  });
+}
+
+test("respond --no-notify sends sendResponse false and keeps the comment as typed", async () => {
+  freshLog();
+  serveEvent(inviteEvent());
+  await run("respond", "--id", "EVT1", "--response", "accept", "--no-notify", "--comment", "quiet");
+  assert.equal(posts().length, 1);
+  assert.deepEqual(posts()[0].body, { comment: "quiet", sendResponse: false });
+  assert.equal(JSON.parse(lines[0]).data.notify, false);
+});
+
+test("respond without a comment still posts a comment string (agent footer when notifying)", async () => {
+  freshLog();
+  serveEvent(inviteEvent());
+  await run("respond", "--id", "EVT1", "--response", "accept");
+  assert.deepEqual(posts()[0].body, { comment: "Sent from my agent \u{1F916}", sendResponse: true });
+});
+
+test("respond writes one attempt line and one result line, with no comment text", async () => {
+  const log = freshLog();
+  serveEvent(inviteEvent());
+  await run("respond", "--id", "EVT1", "--response", "tentative", "--comment", "SECRET-COMMENT-TEXT");
+  const recs = readLog(log);
+  assert.equal(recs.length, 2);
+  const [attempt, result] = recs;
+  assert.equal(attempt.phase, "attempt");
+  assert.equal(attempt.kind, "calendar_respond");
+  assert.equal(attempt.event_id, "EVT1");
+  assert.equal(attempt.response, "tentative");
+  assert.equal(attempt.notify, true);
+  assert.deepEqual(attempt.to, ["org@other.example.test"]);
+  assert.equal(attempt.subject_sha8, createHash("sha256").update("Planning call").digest("hex").slice(0, 8));
+  assert.equal(result.phase, "result");
+  assert.equal(result.ok, true);
+  assert.equal(result.send_id, attempt.send_id);
+  const raw = readFileSync(log, "utf8");
+  assert.ok(!raw.includes("SECRET-COMMENT-TEXT"));
+  assert.ok(!raw.includes("Planning call"));
+});
+
+test("respond --no-notify is still logged, with notify false", async () => {
+  const log = freshLog();
+  serveEvent(inviteEvent());
+  await run("respond", "--id", "EVT1", "--response", "decline", "--no-notify");
+  const recs = readLog(log);
+  assert.equal(recs.length, 2);
+  assert.equal(recs[0].notify, false);
+});
+
+for (const [label, args, code] of [
+  ["missing --id", ["--response", "accept"], "MISSING_ID"],
+  ["missing --response", ["--id", "EVT1"], "MISSING_RESPONSE"],
+  ["bad --response", ["--id", "EVT1", "--response", "maybe"], "INVALID_RESPONSE"],
+  ["comment over the cap", ["--id", "EVT1", "--response", "accept", "--comment", "x".repeat(2001)], "COMMENT_TOO_LONG"],
+] as const) {
+  test(`respond refuses ${label} with no Graph call and no log line`, async () => {
+    const log = freshLog();
+    serveEvent(inviteEvent());
+    await runExpectingExit("respond", ...args);
+    assert.equal(calls.length, 0);
+    assert.equal(readLog(log).length, 0);
+    const result = JSON.parse(lines[0]);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, code);
+  });
+}
+
+test("respond accepts a comment of exactly the cap", async () => {
+  freshLog();
+  serveEvent(inviteEvent());
+  await run("respond", "--id", "EVT1", "--response", "accept", "--comment", "x".repeat(2000));
+  assert.equal(posts().length, 1);
+});
+
+test("respond refuses an event you organize: plain message, no POST, no log line", async () => {
+  const log = freshLog();
+  serveEvent({ ...inviteEvent(), isOrganizer: true });
+  await runExpectingExit("respond", "--id", "EVT1", "--response", "accept");
+  assert.equal(posts().length, 0);
+  assert.equal(readLog(log).length, 0);
+  const result = JSON.parse(lines[0]);
+  assert.equal(result.code, "IS_ORGANIZER");
+  assert.match(result.error, /You organize this event/);
+});
+
+test("respond: event read failure means no POST (fail closed)", async () => {
+  const log = freshLog();
+  serveEvent(new Error("Graph API 404"));
+  await runExpectingExit("respond", "--id", "EVT1", "--response", "accept");
+  assert.equal(posts().length, 0);
+  assert.equal(readLog(log).length, 0);
+  assert.equal(JSON.parse(lines[0]).code, "GET_FAILED");
+});
+
+test("respond: a failed POST logs a result line with ok false", async () => {
+  const log = freshLog();
+  setTransportForTests(async (path, options) => {
+    const method = String(options.method || "GET");
+    calls.push({ path, method, body: undefined, headers: options.headers });
+    if (method === "GET") return inviteEvent();
+    throw Object.assign(new Error("Graph API 403"), { status: 403 });
+  });
+  await runExpectingExit("respond", "--id", "EVT1", "--response", "accept");
+  const recs = readLog(log);
+  assert.equal(recs.length, 2);
+  assert.equal(recs[1].ok, false);
+  assert.equal(recs[1].status, 403);
+  assert.equal(JSON.parse(lines[0]).code, "RESPOND_FAILED");
 });
 
 test("create still sends the attendee list as given (unchanged)", async () => {
