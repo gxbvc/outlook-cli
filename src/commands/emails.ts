@@ -11,6 +11,7 @@ import {
 import { footedContent } from "../footer.js";
 import { collectAddrs, replyWithRecipients, forwardMessage } from "../reply.js";
 import { failCode } from "../sendlog.js";
+import { headersPath, pickHeaders } from "../headers.js";
 import { parseTask, taskHeaders, sendThroughDraft, sentIds } from "../senddraft.js";
 import { applyBodyFilesOrExit } from "../bodyfile.js";
 
@@ -59,6 +60,17 @@ export function registerEmails(program: Command) {
         const data = await graphRequest(`/me/messages/${opts.id}`);
         out(data);
       } catch (e: any) { err(e.message, "GET_FAILED"); }
+    });
+
+  emails
+    .command("headers")
+    .description("Print only the reply-matching headers of an email (never a body, subject, preview or file name)")
+    .requiredOption("--id <id>", "Message ID")
+    .action(async (opts) => {
+      try {
+        const data = await graphRequest(headersPath(opts.id));
+        out(pickHeaders(data));
+      } catch (e: any) { err(e.message, "HEADERS_FAILED"); }
     });
 
   emails

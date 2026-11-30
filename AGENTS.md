@@ -20,6 +20,7 @@ outlook-cli me                                      # Get current user profile
 # Emails. send, reply, and forward always end with "Sent from my agent 🤖" (see note below the block)
 outlook-cli emails list [--folder inbox] [--limit 25] [--search "query"] [--filter "..."] [--user EMAIL]
 outlook-cli emails get --id MESSAGE_ID
+outlook-cli emails headers --id MESSAGE_ID           # header-only read for reply matching: prints {id, internetMessageId, conversationId, from, headers} with only Message-ID, In-Reply-To, References, From, To, Cc, Date, Authentication-Results, X-GXB-Task (null when absent, array when repeated). Selects only id,internetMessageId,conversationId,from,internetMessageHeaders: never a body, subject, preview or attachment name
 outlook-cli emails send --to "a@example.test" --subject "Hi" [--text "body"] [--html "<p>body</p>"] [--cc "..."] [--bcc "..."] [--attach PATH ...] [--task NUMBER]
 outlook-cli emails reply --id MESSAGE_ID [--text "reply"] [--html "<p>reply</p>"] [--reply-all] [--to "..."] [--cc "..."] [--bcc "..."] [--attach PATH ...] [--task NUMBER]  # --to/--cc/--bcc add people, stay in the thread
 outlook-cli emails forward --id MESSAGE_ID --to "a@example.test" [--html "<p>note</p>"] [--cc "..."] [--bcc "..."] [--attach PATH ...]  # original's attachments come along
