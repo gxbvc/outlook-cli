@@ -1,9 +1,10 @@
 import { createServer } from "http";
 import { URL } from "url";
-import { mkdirSync, writeFileSync, readFileSync, existsSync } from "fs";
-import { CLIENT_ID, CLIENT_SECRET, REDIRECT_URI, AUTHORITY, SCOPES, TOKENS_DIR, TOKENS_FILE } from "./config.js";
+import { mkdirSync, writeFileSync, readFileSync, existsSync, chmodSync } from "fs";
+import { dirname } from "path";
+import { CLIENT_ID, CLIENT_SECRET, REDIRECT_URI, AUTHORITY, SCOPES, TOKENS_FILE } from "./config.js";
 
-interface TokenData {
+export interface TokenData {
   access_token: string;
   refresh_token?: string;
   expires_in: number;
@@ -82,9 +83,17 @@ export async function refreshTokens(refreshToken: string, grantedScope?: string)
   };
 }
 
+// The token file holds an access token and a refresh token: owner only (0600). writeFileSync's mode applies only when it
+// creates the file, so an older, looser file is tightened first and once more after the write.
+export function writeTokenFile(file: string, tokens: TokenData): void {
+  mkdirSync(dirname(file), { recursive: true });
+  if (existsSync(file)) chmodSync(file, 0o600);
+  writeFileSync(file, JSON.stringify(tokens, null, 2), { mode: 0o600 });
+  chmodSync(file, 0o600);
+}
+
 function saveTokens(tokens: TokenData): void {
-  mkdirSync(TOKENS_DIR, { recursive: true });
-  writeFileSync(TOKENS_FILE, JSON.stringify(tokens, null, 2));
+  writeTokenFile(TOKENS_FILE, tokens);
 }
 
 export function loadTokens(): TokenData | null {
