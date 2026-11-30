@@ -20,8 +20,8 @@ outlook-cli me                                      # Get current user profile
 # Emails. send, reply, and forward always end with "Sent from my agent 🤖" (see note below the block)
 outlook-cli emails list [--folder inbox] [--limit 25] [--search "query"] [--filter "..."] [--user EMAIL]
 outlook-cli emails get --id MESSAGE_ID
-outlook-cli emails send --to "a@example.test" --subject "Hi" [--text "body"] [--html "<p>body</p>"] [--cc "..."] [--bcc "..."] [--attach PATH ...]
-outlook-cli emails reply --id MESSAGE_ID [--text "reply"] [--html "<p>reply</p>"] [--reply-all] [--to "..."] [--cc "..."] [--bcc "..."] [--attach PATH ...]  # --to/--cc/--bcc add people, stay in the thread
+outlook-cli emails send --to "a@example.test" --subject "Hi" [--text "body"] [--html "<p>body</p>"] [--cc "..."] [--bcc "..."] [--attach PATH ...] [--task NUMBER]
+outlook-cli emails reply --id MESSAGE_ID [--text "reply"] [--html "<p>reply</p>"] [--reply-all] [--to "..."] [--cc "..."] [--bcc "..."] [--attach PATH ...] [--task NUMBER]  # --to/--cc/--bcc add people, stay in the thread
 outlook-cli emails forward --id MESSAGE_ID --to "a@example.test" [--html "<p>note</p>"] [--cc "..."] [--bcc "..."] [--attach PATH ...]  # original's attachments come along
 # --to/--cc/--bcc on reply and forward: comma-separated and/or repeated (--cc a@example.test,b@example.test --cc c@example.test).
 outlook-cli emails move --id MESSAGE_ID --folder FOLDER_ID
@@ -33,8 +33,8 @@ outlook-cli emails download --id MESSAGE_ID [--attachment-id ATT_ID] [--out PATH
 
 # Drafts
 outlook-cli drafts list [--limit 25]
-outlook-cli drafts create --to "a@example.test" --subject "Hi" [--text "body"] [--html "..."] [--cc "..."] [--bcc "..."] [--attach PATH ...]
-outlook-cli drafts reply --id MESSAGE_ID [--text "reply"] [--reply-all] [--attach PATH ...]
+outlook-cli drafts create --to "a@example.test" --subject "Hi" [--text "body"] [--html "..."] [--cc "..."] [--bcc "..."] [--attach PATH ...] [--task NUMBER]
+outlook-cli drafts reply --id MESSAGE_ID [--text "reply"] [--reply-all] [--attach PATH ...] [--task NUMBER]
 outlook-cli drafts forward --id MESSAGE_ID [--to "a@example.test"] [--html "<p>note</p>"] [--cc "..."] [--bcc "..."] [--attach PATH ...]  # returns owaUrl
 outlook-cli drafts update --id DRAFT_ID [--to "..."] [--subject "..."] [--text "..."] [--cc "..."] [--bcc "..."] [--attach PATH ...]
 outlook-cli drafts attach --id DRAFT_ID --file PATH [--file PATH ...]
@@ -89,7 +89,9 @@ outlook-cli files sync LOCAL_DIR PATH [--drive me|shared] --dry-run|--apply  # m
 # Local details for this machine (whose drive, cron jobs that use this CLI): AGENTS.local.md (untracked).
 ```
 
-**Reply recipients:** `emails reply` without `--to/--cc/--bcc` calls Graph `/reply` (or `/replyAll`). With any of them it calls `createReply` (or `createReplyAll`), PATCHes the recipients, attaches files, and sends, so the reply stays in the thread with the quoted history. Added addresses join the existing recipients. An address already in To, Cc or Bcc is not added again (compared case-insensitively), no existing recipient is dropped, and the sending mailbox is never added to itself. Without `--reply-all` the reply goes to the sender plus any `--to`. If a step fails, the half-built draft is deleted. To let the mailbox owner review first, use `drafts reply` and send from Outlook.
+**Every send goes through a draft; Message-ID and task header:** `emails send` and `emails reply` never call `/sendMail`, `/reply` or `/replyAll` (they return no id). They build a draft (a new message, or `createReply` / `createReplyAll`), read its `internetMessageId` and `conversationId`, write both to the send log, then send the draft. Exchange keeps the draft's `internetMessageId` on the sent copy: it is the RFC Message-ID that replies carry in In-Reply-To and References. Output: `{message, internetMessageId, conversationId, id}` (`id` is the Graph id at send time; Exchange moves the message to Sent Items, where the id can change). If Graph returns a draft with no `internetMessageId`, the CLI writes its own `<gxb-RANDOM@domain>` onto the draft first. A failed step deletes the draft. A failed send (HTTP 4xx, or the send log refusing) deletes it too; for a network error or a 5xx the mail may have gone out, so the draft stays and the error names it (check Sent Items). `--task NUMBER` (digits only; a leading # is dropped; anything else is refused with code `USAGE` before any Graph call) puts the header `X-GXB-Task: NUMBER` on the draft with `internetMessageHeaders`. The CLI reads the draft back to check the header; if Graph did not keep it, the draft is deleted and nothing is sent. It never changes the subject or the body. `drafts create` and `drafts reply` take `--task` too (the send then keeps the header).
+
+**Reply recipients:** `emails reply` calls `createReply` (or `createReplyAll`). With `--to/--cc/--bcc` it also PATCHes the recipients. It then attaches files and sends the draft, so the reply stays in the thread with the quoted history. Added addresses join the existing recipients. An address already in To, Cc or Bcc is not added again (compared case-insensitively), no existing recipient is dropped, and the sending mailbox is never added to itself. Without `--reply-all` the reply goes to the sender plus any `--to`. If a step fails, the half-built draft is deleted. To let the mailbox owner review first, use `drafts reply` and send from Outlook.
 
 **Agent footer:** every email from `emails send`, `emails reply`, and `emails forward` ends with "Sent from my agent 🤖" (gray footer in HTML; no opt-out, never doubled). This marks it as agent-written, like the 🤖 prefix in slack-cli and imessages-cli. Do not add it yourself. Drafts get no footer, because the mailbox owner reviews and sends those. Plain `--text` replies and forwards are sent as HTML with `<br>` line breaks, because Graph collapses newlines in a reply comment.
 
@@ -102,7 +104,7 @@ Every command that makes Graph send mail writes to a local log first: `emails se
 - Path: `~/.local/state/outlook-cli/sends.jsonl`. Set `OUTLOOK_CLI_SEND_LOG` to another absolute path to move it.
 - Folder mode 0700, file mode 0600, append only. If the file is a symlink, if the file is wider than 0600 or the folder wider than 0700, or if the line cannot be written, the command sends nothing and exits non-zero with code `SEND_LOG_FAILED`.
 - Two lines per send, joined by `send_id`: `phase: "attempt"` before the Graph call, then `phase: "result"` with `ok` and the HTTP `status` on failure.
-- Attempt fields: `ts` (UTC), `kind` (`send`, `reply`, `reply_all`, `forward`, `draft_send`, `draft_send_scheduled`, `event_create`, `event_update`, `event_cancel`, `event_delete`, `event_forward`, `calendar_respond`), `from` (the mailbox used), `to`, `cc`, `bcc` (lower-case addresses; `null` when Graph picks them and the CLI does not know them), `subject_sha8` (first 8 hex of sha256 of the exact subject; `null` with `subject_note` when the subject is not known), `message_id` or `event_id`, `response` and `notify` (calendar_respond only), `note`, and `caller` (`herdr_tab_id`, `herdr_pane_id`, `herdr_workspace_id` when set, else `parent_process`; `launchd_label` from `XPC_SERVICE_NAME` when set; `cwd` basename).
+- Attempt fields: `ts` (UTC), `kind` (`send`, `reply`, `reply_all`, `forward`, `draft_send`, `draft_send_scheduled`, `event_create`, `event_update`, `event_cancel`, `event_delete`, `event_forward`, `calendar_respond`), `from` (the mailbox used), `to`, `cc`, `bcc` (lower-case addresses; `null` when Graph picks them and the CLI does not know them), `subject_sha8` (first 8 hex of sha256 of the exact subject; `null` with `subject_note` when the subject is not known), `message_id` or `event_id`, `internet_message_id`, `conversation_id`, `draft_id` and `task` (`emails send` and `emails reply`: known before the send, from the draft), `response` and `notify` (calendar_respond only), `note`, and `caller` (`herdr_tab_id`, `herdr_pane_id`, `herdr_workspace_id` when set, else `parent_process`; `launchd_label` from `XPC_SERVICE_NAME` when set; `cwd` basename).
 - Never logged: subject text, body, comments, attachment names or contents, tokens.
 
 Find who sent a subject: `grep "$(printf %s 'Exact subject' | shasum -a 256 | cut -c1-8)" ~/.local/state/outlook-cli/sends.jsonl`

@@ -1,7 +1,8 @@
 import { graphRequest } from "./graph.js";
-import { attachAllToDraft } from "./attachments.js";
+import { attachAllToDraft, type AttachedSummary } from "./attachments.js";
 import { footedComment } from "./footer.js";
 import { loggedSend, SendLogError } from "./sendlog.js";
+import { parseTask, taskHeaders, sendThroughDraft } from "./senddraft.js";
 
 export interface Recipient {
   emailAddress: { address: string; name?: string };
@@ -66,6 +67,7 @@ export interface ReplyOpts {
   cc?: string[];
   bcc?: string[];
   attach?: string[];
+  task?: string;
 }
 
 export function hasAddedRecipients(opts: { to?: string[]; cc?: string[]; bcc?: string[] }): boolean {
@@ -84,56 +86,63 @@ async function mailboxAddress(draft: any): Promise<string | null> {
   }
 }
 
-// Reply that adds recipients and stays in the thread:
+// Every reply goes through a draft, so its Message-ID is known before the send:
 // createReply(All) with the comment (Graph puts it above the quoted history),
-// PATCH the recipients, attach files, send. The agent footer comes from footedComment, once.
+// PATCH the recipients when some were added, attach files, add the task header (--task),
+// read the ids, send. The agent footer comes from footedComment, once.
+// A failed step deletes the draft (see sendThroughDraft).
 export async function replyWithRecipients(opts: ReplyOpts) {
   const added = {
     to: parseAddrs(opts.to),
     cc: parseAddrs(opts.cc),
     bcc: parseAddrs(opts.bcc),
   };
+  const addedAny = added.to.length + added.cc.length + added.bcc.length > 0;
+  const task = parseTask(opts.task);
   const endpoint = opts.replyAll ? "createReplyAll" : "createReply";
-  const draft = await graphRequest(`/me/messages/${opts.id}/${endpoint}`, {
-    method: "POST",
-    body: JSON.stringify({ comment: footedComment(opts) }),
-  });
-  try {
-    const self = await mailboxAddress(draft);
-    const merged = mergeRecipients(
-      {
-        to: draft.toRecipients || [],
-        cc: draft.ccRecipients || [],
-        bcc: draft.bccRecipients || [],
-      },
-      added,
-      self,
-    );
-    await graphRequest(`/me/messages/${draft.id}`, {
-      method: "PATCH",
-      body: JSON.stringify({
-        toRecipients: merged.to,
-        ccRecipients: merged.cc,
-        bccRecipients: merged.bcc,
-      }),
+  let attached: AttachedSummary[] = [];
+  let merged: { to: Recipient[]; cc: Recipient[]; bcc: Recipient[] } = { to: [], cc: [], bcc: [] };
+  const sent = await sendThroughDraft(async (track) => {
+    const createBody: any = { comment: footedComment(opts) };
+    if (task) createBody.message = { internetMessageHeaders: taskHeaders(task) };
+    const draft = await graphRequest(`/me/messages/${opts.id}/${endpoint}`, {
+      method: "POST",
+      body: JSON.stringify(createBody),
     });
-    const attached = opts.attach?.length ? await attachAllToDraft(draft.id, opts.attach) : [];
-    await loggedSend(
-      {
+    if (draft?.id) track(draft.id);
+    const existing = {
+      to: draft.toRecipients || [],
+      cc: draft.ccRecipients || [],
+      bcc: draft.bccRecipients || [],
+    };
+    if (addedAny) {
+      const self = await mailboxAddress(draft);
+      merged = mergeRecipients(existing, added, self);
+      await graphRequest(`/me/messages/${draft.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          toRecipients: merged.to,
+          ccRecipients: merged.cc,
+          bccRecipients: merged.bcc,
+        }),
+      });
+    } else {
+      merged = existing;
+    }
+    attached = opts.attach?.length ? await attachAllToDraft(draft.id, opts.attach) : [];
+    return {
+      draft,
+      task,
+      info: {
         kind: opts.replyAll ? "reply_all" : "reply",
         to: merged.to, cc: merged.cc, bcc: merged.bcc,
         subject: typeof draft.subject === "string" ? draft.subject : null,
         subjectNote: "reply draft had no subject field",
         message_id: opts.id,
       },
-      () => graphRequest(`/me/messages/${draft.id}/send`, { method: "POST" }),
-    );
-    return { attached, recipients: merged };
-  } catch (e) {
-    // Do not leave a half-built reply in Drafts.
-    try { await graphRequest(`/me/messages/${draft.id}`, { method: "DELETE" }); } catch { /* ignore */ }
-    throw e;
-  }
+    };
+  });
+  return { attached, recipients: merged, sent };
 }
 
 export interface ForwardOpts {

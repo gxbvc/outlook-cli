@@ -28,6 +28,10 @@ export interface SendInfo {
   subject?: string | null;
   subjectNote?: string;
   message_id?: string;           // the message replied to / forwarded / the draft sent
+  internet_message_id?: string;  // RFC Message-ID of the mail we send (from the draft, known before the send)
+  conversation_id?: string;      // Graph conversationId of that mail
+  draft_id?: string;             // Graph id of the draft that was sent
+  task?: string;                 // task number put in the X-GXB-Task header (--task)
   event_id?: string;
   note?: string;                 // fixed text from the code (never user input)
   response?: string;             // calendar_respond: accept | decline | tentative
@@ -43,7 +47,9 @@ export class SendLogError extends Error {
 
 // Error code for a command's JSON envelope: SEND_LOG_FAILED when the log refused the send.
 export function failCode(e: unknown, fallback: string): string {
-  return e instanceof SendLogError ? e.code : fallback;
+  if (e instanceof SendLogError) return e.code;
+  if ((e as any)?.code === "USAGE") return "USAGE"; // bad --task, refused before any Graph call
+  return fallback;
 }
 
 export function sendLogPath(): string {
@@ -190,6 +196,10 @@ export async function loggedSend<T>(info: SendInfo, call: () => Promise<T>): Pro
   };
   if (attempt.subject_sha8 === null) attempt.subject_note = info.subjectNote || "subject not known before the send";
   if (info.message_id) attempt.message_id = info.message_id;
+  if (info.internet_message_id) attempt.internet_message_id = info.internet_message_id;
+  if (info.conversation_id) attempt.conversation_id = info.conversation_id;
+  if (info.draft_id) attempt.draft_id = info.draft_id;
+  if (info.task) attempt.task = info.task;
   if (info.event_id) attempt.event_id = info.event_id;
   if (info.response) attempt.response = info.response;
   if (info.notify !== undefined) attempt.notify = info.notify;

@@ -4,14 +4,14 @@ import { join, resolve } from "path";
 import { graphRequest, out, err } from "../graph.js";
 import {
   loadAll,
-  hasLarge,
   toFileAttachmentJson,
   attachAllToDraft,
   INLINE_LIMIT_BYTES,
 } from "../attachments.js";
-import { footedContent, footedComment } from "../footer.js";
-import { collectAddrs, hasAddedRecipients, replyWithRecipients, forwardMessage } from "../reply.js";
-import { loggedSend, failCode } from "../sendlog.js";
+import { footedContent } from "../footer.js";
+import { collectAddrs, replyWithRecipients, forwardMessage } from "../reply.js";
+import { failCode } from "../sendlog.js";
+import { parseTask, taskHeaders, sendThroughDraft, sentIds } from "../senddraft.js";
 import { applyBodyFilesOrExit } from "../bodyfile.js";
 
 const collect = (v: string, acc: string[]) => { acc.push(v); return acc; };
@@ -73,9 +73,11 @@ export function registerEmails(program: Command) {
     .option("--cc <addresses>", "Comma-separated CC")
     .option("--bcc <addresses>", "Comma-separated BCC")
     .option("--attach <path>", "File to attach (repeatable)", collect, [])
+    .option("--task <number>", "Task number: adds the header X-GXB-Task (header only; subject and body stay as written)")
     .action(async (opts) => {
       applyBodyFilesOrExit(opts);
       try {
+        const task = parseTask(opts.task);
         const toRecipients = opts.to.split(",").map((e: string) => ({
           emailAddress: { address: e.trim() },
         }));
@@ -87,10 +89,12 @@ export function registerEmails(program: Command) {
           : undefined;
 
         const attachPaths: string[] = opts.attach || [];
+        const loaded = loadAll(attachPaths);
 
-        if (attachPaths.length === 0 || !hasLarge(attachPaths)) {
-          // All small: single /me/sendMail call with inline attachments
-          const message: any = {
+        // Every new mail goes through a draft (also with no files or small files), so the
+        // Message-ID is known before the send. Small files go inline, large ones by upload session.
+        const sent = await sendThroughDraft(async (track) => {
+          const draftBody: any = {
             subject: opts.subject,
             body: {
               contentType: opts.html ? "HTML" : "Text",
@@ -98,67 +102,37 @@ export function registerEmails(program: Command) {
             },
             toRecipients,
           };
-          if (ccRecipients) message.ccRecipients = ccRecipients;
-          if (bccRecipients) message.bccRecipients = bccRecipients;
+          if (ccRecipients) draftBody.ccRecipients = ccRecipients;
+          if (bccRecipients) draftBody.bccRecipients = bccRecipients;
+          if (task) draftBody.internetMessageHeaders = taskHeaders(task);
 
-          const attSummary: { name: string; size: number }[] = [];
-          if (attachPaths.length > 0) {
-            const loaded = loadAll(attachPaths);
-            message.attachments = loaded.map(toFileAttachmentJson);
-            for (const a of loaded) attSummary.push({ name: a.name, size: a.size });
+          const smallInline = loaded.filter((a) => a.size <= INLINE_LIMIT_BYTES);
+          const largeRemaining = loaded.filter((a) => a.size > INLINE_LIMIT_BYTES);
+          if (smallInline.length > 0) {
+            draftBody.attachments = smallInline.map(toFileAttachmentJson);
           }
 
-          await loggedSend(
-            { kind: "send", to: toRecipients, cc: ccRecipients || [], bcc: bccRecipients || [], subject: opts.subject },
-            () => graphRequest("/me/sendMail", {
-              method: "POST",
-              body: JSON.stringify({ message }),
-            }),
-          );
+          const draft = await graphRequest("/me/messages", {
+            method: "POST",
+            body: JSON.stringify(draftBody),
+          });
+          if (draft?.id) track(draft.id);
 
-          out(attachPaths.length > 0
-            ? { message: "Email sent", attachments: attSummary }
-            : { message: "Email sent" });
-          return;
-        }
+          for (const a of largeRemaining) {
+            await attachAllToDraft(draft.id, [a.path]);
+          }
 
-        // Large attachments present: create draft, attach, send
-        const draftBody: any = {
-          subject: opts.subject,
-          body: {
-            contentType: opts.html ? "HTML" : "Text",
-            content: footedContent(opts),
-          },
-          toRecipients,
-        };
-        if (ccRecipients) draftBody.ccRecipients = ccRecipients;
-        if (bccRecipients) draftBody.bccRecipients = bccRecipients;
-
-        // Inline-attach all small ones at draft creation
-        const loaded = loadAll(attachPaths);
-        const smallInline = loaded.filter((a) => a.size <= INLINE_LIMIT_BYTES);
-        const largeRemaining = loaded.filter((a) => a.size > INLINE_LIMIT_BYTES);
-        if (smallInline.length > 0) {
-          draftBody.attachments = smallInline.map(toFileAttachmentJson);
-        }
-
-        const draft = await graphRequest("/me/messages", {
-          method: "POST",
-          body: JSON.stringify(draftBody),
+          return {
+            draft,
+            task,
+            info: { kind: "send" as const, to: toRecipients, cc: ccRecipients || [], bcc: bccRecipients || [], subject: opts.subject, message_id: draft.id },
+          };
         });
-
-        for (const a of largeRemaining) {
-          await attachAllToDraft(draft.id, [a.path]);
-        }
-
-        await loggedSend(
-          { kind: "send", to: toRecipients, cc: ccRecipients || [], bcc: bccRecipients || [], subject: opts.subject, message_id: draft.id },
-          () => graphRequest(`/me/messages/${draft.id}/send`, { method: "POST" }),
-        );
 
         out({
           message: "Email sent",
-          attachments: loaded.map((a) => ({ name: a.name, size: a.size })),
+          ...sentIds(sent),
+          ...(attachPaths.length > 0 ? { attachments: loaded.map((a) => ({ name: a.name, size: a.size })) } : {}),
         });
       } catch (e: any) { err(e.message, failCode(e, "SEND_FAILED")); }
     });
@@ -176,60 +150,18 @@ export function registerEmails(program: Command) {
     .option("--cc <addresses>", "Add CC recipients (comma-separated, repeatable)", collectAddrs, [])
     .option("--bcc <addresses>", "Add BCC recipients (comma-separated, repeatable)", collectAddrs, [])
     .option("--attach <path>", "File to attach (repeatable)", collect, [])
+    .option("--task <number>", "Task number: adds the header X-GXB-Task (header only; subject and body stay as written)")
     .action(async (opts) => {
       applyBodyFilesOrExit(opts);
       try {
-        const attachPaths: string[] = opts.attach || [];
-
-        if (hasAddedRecipients(opts)) {
-          // Added recipients: createReply(All) → PATCH recipients → attach → send, still in the thread
-          const { attached } = await replyWithRecipients({ ...opts, attach: attachPaths });
-          out(attached.length > 0
-            ? { message: "Reply sent", attachments: attached.map((a) => ({ name: a.name, size: a.size })) }
-            : { message: "Reply sent" });
-          return;
-        }
-
-        if (attachPaths.length === 0) {
-          const endpoint = opts.replyAll ? "replyAll" : "reply";
-          // Graph builds the recipients and the "RE:" subject itself, so neither is known here.
-          await loggedSend(
-            {
-              kind: opts.replyAll ? "reply_all" : "reply", to: null, cc: null, bcc: null, subject: null,
-              subjectNote: "Graph sets the reply subject and recipients; not known before the send",
-              message_id: opts.id,
-            },
-            () => graphRequest(`/me/messages/${opts.id}/${endpoint}`, {
-              method: "POST",
-              body: JSON.stringify({
-                comment: footedComment(opts),
-              }),
-            }),
-          );
-          out({ message: `Reply sent` });
-          return;
-        }
-
-        // Attachments: createReply(All) → attach files → send
-        const createEndpoint = opts.replyAll ? "createReplyAll" : "createReply";
-        const draft = await graphRequest(`/me/messages/${opts.id}/${createEndpoint}`, {
-          method: "POST",
-          body: JSON.stringify({ comment: footedComment(opts) }),
+        // Every reply goes through a draft: createReply(All) → [PATCH recipients] → attach → send,
+        // still in the thread. No /reply or /replyAll call: they return no Message-ID.
+        const { attached, sent } = await replyWithRecipients({ ...opts, attach: opts.attach || [] });
+        out({
+          message: "Reply sent",
+          ...sentIds(sent),
+          ...(attached.length > 0 ? { attachments: attached.map((a) => ({ name: a.name, size: a.size })) } : {}),
         });
-
-        const attached = await attachAllToDraft(draft.id, attachPaths);
-        await loggedSend(
-          {
-            kind: opts.replyAll ? "reply_all" : "reply",
-            to: draft.toRecipients || [], cc: draft.ccRecipients || [], bcc: draft.bccRecipients || [],
-            subject: typeof draft.subject === "string" ? draft.subject : null,
-            subjectNote: "reply draft had no subject field",
-            message_id: opts.id,
-          },
-          () => graphRequest(`/me/messages/${draft.id}/send`, { method: "POST" }),
-        );
-
-        out({ message: "Reply sent", attachments: attached.map((a) => ({ name: a.name, size: a.size })) });
       } catch (e: any) { err(e.message, failCode(e, "REPLY_FAILED")); }
     });
 

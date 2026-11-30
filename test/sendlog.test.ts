@@ -126,9 +126,10 @@ function assertNoSecrets(path = logPath) {
 
 // ---- every send path writes attempt + result ----
 
-test("emails send (sendMail): attempt + result, lower-case addresses, subject hash", async () => {
+test("emails send (through a draft): attempt + result, lower-case addresses, subject hash", async () => {
   await run("emails", "send", "--to", "Bob@Example.test, amy@example.test", "--cc", "Cc@Example.test", "--bcc", "B@example.test", "--subject", SUBJECT, "--text", BODY);
-  assert.ok(calls.some((c) => c.path.endsWith("/sendMail")));
+  assert.ok(!calls.some((c) => c.path.endsWith("/sendMail")), "no /sendMail: it returns no id");
+  assert.ok(calls.some((c) => c.path.endsWith("/BIGDRAFT/send")));
   assertPair("send", (a) => {
     assert.deepEqual(a.to, ["bob@example.test", "amy@example.test"]);
     assert.deepEqual(a.cc, ["cc@example.test"]);
@@ -156,17 +157,16 @@ test("emails send with a large attachment (draft + /send): attempt + result, no 
   });
 });
 
-test("emails reply (plain /reply): subject unknown, null with a note", async () => {
+test("emails reply (createReply + /send): recipients and subject come from the draft", async () => {
   await run("emails", "reply", "--id", "MSG1", "--text", BODY);
   assertPair("reply", (a) => {
     assert.equal(a.message_id, "MSG1");
-    assert.equal(a.subject_sha8, null);
-    assert.match(a.subject_note, /Graph sets the reply subject/);
-    assert.equal(a.to, null);
+    assert.equal(a.subject_sha8, sha8(`RE: ${SUBJECT}`));
+    assert.deepEqual(a.to, ["sender@example.test"]);
   });
 });
 
-test("emails reply --reply-all (plain /replyAll)", async () => {
+test("emails reply --reply-all (createReplyAll + /send)", async () => {
   await run("emails", "reply", "--id", "MSG1", "--text", BODY, "--reply-all");
   assertPair("reply_all");
 });

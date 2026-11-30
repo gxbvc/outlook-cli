@@ -2,6 +2,7 @@ import { Command } from "commander";
 import { graphRequest, out, err, owaUrl } from "../graph.js";
 import { loggedSend, failCode } from "../sendlog.js";
 import { applyBodyFilesOrExit } from "../bodyfile.js";
+import { parseTask, taskHeaders, ensureTaskHeader } from "../senddraft.js";
 import {
   loadAll,
   hasLarge,
@@ -11,6 +12,16 @@ import {
 } from "../attachments.js";
 
 const collect = (v: string, acc: string[]) => { acc.push(v); return acc; };
+
+// A draft that must carry X-GXB-Task but does not is deleted, so no half-made draft stays behind.
+async function ensureOrDelete(draftId: string, task: string): Promise<void> {
+  try {
+    await ensureTaskHeader(draftId, task);
+  } catch (e) {
+    try { await graphRequest(`/me/messages/${draftId}`, { method: "DELETE" }); } catch { /* ignore */ }
+    throw e;
+  }
+}
 
 export function registerDrafts(program: Command) {
   const drafts = program.command("drafts").description("Manage drafts");
@@ -52,9 +63,11 @@ export function registerDrafts(program: Command) {
     .option("--cc <addresses>", "Comma-separated CC")
     .option("--bcc <addresses>", "Comma-separated BCC")
     .option("--attach <path>", "File to attach (repeatable)", collect, [])
+    .option("--task <number>", "Task number: adds the header X-GXB-Task to the draft (sends keep it)")
     .action(async (opts) => {
       applyBodyFilesOrExit(opts);
       try {
+        const task = parseTask(opts.task);
         const body: any = {
           subject: opts.subject,
           body: {
@@ -75,6 +88,7 @@ export function registerDrafts(program: Command) {
             emailAddress: { address: e.trim() },
           }));
         }
+        if (task) body.internetMessageHeaders = taskHeaders(task);
 
         const attachPaths: string[] = opts.attach || [];
         let loaded: ReturnType<typeof loadAll> = [];
@@ -90,6 +104,7 @@ export function registerDrafts(program: Command) {
           method: "POST",
           body: JSON.stringify(body),
         });
+        if (task) await ensureOrDelete(data.id, task);
 
         // Upload any large attachments after draft creation
         if (attachPaths.length > 0 && hasLarge(attachPaths)) {
@@ -107,7 +122,7 @@ export function registerDrafts(program: Command) {
         } else {
           out({ ...data, owaUrl: link });
         }
-      } catch (e: any) { err(e.message, "CREATE_FAILED"); }
+      } catch (e: any) { err(e.message, failCode(e, "CREATE_FAILED")); }
     });
 
   drafts
@@ -133,18 +148,22 @@ export function registerDrafts(program: Command) {
     .option("--html-file <path>", "HTML body from a file (0600, regular file, max 1 MB; not with --text/--html)")
     .option("--reply-all", "Reply to all")
     .option("--attach <path>", "File to attach (repeatable)", collect, [])
+    .option("--task <number>", "Task number: adds the header X-GXB-Task to the draft (sends keep it)")
     .action(async (opts) => {
       applyBodyFilesOrExit(opts);
       try {
+        const task = parseTask(opts.task);
         const endpoint = opts.replyAll ? "createReplyAll" : "createReply";
         const body: any = {};
         if (opts.text || opts.html) {
           body.comment = opts.html || opts.text;
         }
+        if (task) body.message = { internetMessageHeaders: taskHeaders(task) };
         const data = await graphRequest(`/me/messages/${opts.id}/${endpoint}`, {
           method: "POST",
           body: JSON.stringify(body),
         });
+        if (task) await ensureOrDelete(data.id, task);
 
         const attachPaths: string[] = opts.attach || [];
         if (attachPaths.length > 0) {
@@ -153,7 +172,7 @@ export function registerDrafts(program: Command) {
           return;
         }
         out(data);
-      } catch (e: any) { err(e.message, "REPLY_DRAFT_FAILED"); }
+      } catch (e: any) { err(e.message, failCode(e, "REPLY_DRAFT_FAILED")); }
     });
 
   drafts

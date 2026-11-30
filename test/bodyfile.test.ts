@@ -141,9 +141,9 @@ test("applyBodyFiles: file options exclude --text, --html and each other", () =>
 
 test("emails send --text-file: the file is the body (plus the footer), logged without the body", async () => {
   await run("emails", "send", "--to", "bob@example.test", "--subject", "s1", "--text-file", bodyFile("a.txt", BODY));
-  const send = calls.find((c) => c.path.endsWith("/sendMail"))!;
-  assert.equal(send.body.message.body.contentType, "Text");
-  assert.equal(send.body.message.body.content, `${BODY.trimEnd()}\n\n${AGENT_FOOTER}`);
+  const send = calls.find((c) => c.method === "POST" && c.path.endsWith("/messages"))!; // the draft
+  assert.equal(send.body.body.contentType, "Text");
+  assert.equal(send.body.body.content, `${BODY.trimEnd()}\n\n${AGENT_FOOTER}`);
   const recs = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
   assert.deepEqual(recs.map((r) => r.phase), ["attempt", "result"]);
   assert.deepEqual(recs[0].to, ["bob@example.test"]);
@@ -152,9 +152,9 @@ test("emails send --text-file: the file is the body (plus the footer), logged wi
 
 test("emails send --html-file: HTML body", async () => {
   await run("emails", "send", "--to", "bob@example.test", "--subject", "s2", "--html-file", bodyFile("h.html", HTML));
-  const send = calls.find((c) => c.path.endsWith("/sendMail"))!;
-  assert.equal(send.body.message.body.contentType, "HTML");
-  assert.ok(send.body.message.body.content.startsWith(HTML));
+  const send = calls.find((c) => c.method === "POST" && c.path.endsWith("/messages"))!; // the draft
+  assert.equal(send.body.body.contentType, "HTML");
+  assert.ok(send.body.body.content.startsWith(HTML));
   assertNotLogged();
 });
 
@@ -166,7 +166,7 @@ test("emails send refuses a bad body file before any Graph call or log line", as
 
 test("emails reply and forward take --text-file as the comment", async () => {
   await run("emails", "reply", "--id", "M1", "--text-file", bodyFile("r.txt", BODY));
-  const reply = calls.find((c) => c.path.endsWith("/M1/reply"))!;
+  const reply = calls.find((c) => c.path.endsWith("/M1/createReply"))!;
   assert.ok(reply.body.comment.includes("Tangerine-Lighthouse body 5512<br>second line"));
   calls = [];
   await run("emails", "forward", "--id", "M2", "--to", "fwd@example.test", "--html-file", bodyFile("f.html", HTML));

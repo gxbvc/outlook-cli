@@ -31,6 +31,8 @@ beforeEach(() => {
   delete process.env.OUTLOOK_USER;
   draft = {
     id: "DRAFT1",
+    internetMessageId: "<draft1@mail.example.test>",
+    conversationId: "CONV1",
     from: { emailAddress: { address: "owner@corp.example.test" } },
     toRecipients: recipients("sender@example.test"),
     ccRecipients: [],
@@ -65,17 +67,24 @@ const patch = () => calls.find((c) => c.method === "PATCH")!;
 const create = () => calls.find((c) => /\/createReply(All)?$/.test(c.path))!;
 const count = (s: string, sub: string) => s.split(sub).length - 1;
 
-test("reply without recipient flags uses plain /reply once, with footer", async () => {
+test("reply without recipient flags goes through a draft (createReply, send), with footer", async () => {
   await run("reply", "--id", "MSG1", "--text", "Thanks");
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].path, "/me/messages/MSG1/reply");
+  assert.deepEqual(calls.map((c) => `${c.method} ${c.path}`), [
+    "POST /me/messages/MSG1/createReply",
+    "POST /me/messages/DRAFT1/send",
+  ]);
   assert.equal(count(calls[0].body.comment, AGENT_FOOTER), 1);
+  assert.deepEqual(JSON.parse(lines[0]).data, {
+    message: "Reply sent", internetMessageId: "<draft1@mail.example.test>", conversationId: "CONV1", id: "DRAFT1",
+  });
 });
 
-test("reply --reply-all without flags uses /replyAll", async () => {
+test("reply --reply-all without flags uses createReplyAll and a draft", async () => {
   await run("reply", "--id", "MSG1", "--text", "Thanks", "--reply-all");
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].path, "/me/messages/MSG1/replyAll");
+  assert.deepEqual(calls.map((c) => `${c.method} ${c.path}`), [
+    "POST /me/messages/MSG1/createReplyAll",
+    "POST /me/messages/DRAFT1/send",
+  ]);
 });
 
 test("reply --cc: createReply, PATCH recipients, send; sender kept, cc added", async () => {
@@ -89,7 +98,10 @@ test("reply --cc: createReply, PATCH recipients, send; sender kept, cc added", a
   assert.deepEqual(addrsOf(patch().body.ccRecipients), ["added@example.test"]);
   assert.deepEqual(patch().body.bccRecipients, []);
   assert.equal(count(create().body.comment, AGENT_FOOTER), 1);
-  assert.deepEqual(JSON.parse(lines[0]), { ok: true, data: { message: "Reply sent" } });
+  assert.deepEqual(JSON.parse(lines[0]), {
+    ok: true,
+    data: { message: "Reply sent", internetMessageId: "<draft1@mail.example.test>", conversationId: "CONV1", id: "DRAFT1" },
+  });
 });
 
 test("reply --cc repeated and comma-separated", async () => {
