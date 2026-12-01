@@ -1,7 +1,7 @@
 import { test, beforeEach, after } from "node:test";
 import assert from "node:assert/strict";
 import { Command } from "commander";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, chmodSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -22,6 +22,9 @@ let drafts: Record<string, any> = {};
 let keepHeaders = true;       // false: Graph drops internetMessageHeaders (create and PATCH)
 let withImid = true;          // false: drafts come back with no internetMessageId
 let sendError: Error | null = null;
+let recLog = "";               // the fake tasks-cli appends its arguments here, one per line
+let recStderr: string[] = [];
+const realError = console.error;
 const realLog = console.log;
 const realExit = process.exit;
 
@@ -51,7 +54,18 @@ beforeEach(() => {
   keepHeaders = true;
   withImid = true;
   sendError = null;
-  logPath = join(mkdtempSync(join(tmpdir(), "olsd-test-")), "state", "sends.jsonl");
+  const tmp = mkdtempSync(join(tmpdir(), "olsd-test-"));
+  logPath = join(tmp, "state", "sends.jsonl");
+  // A fake tasks-cli: logs its arguments and prints FAKE_OUT (default: a recorded row), exits FAKE_EXIT.
+  recLog = join(tmp, "record-args.txt");
+  const fake = join(tmp, "fake-tasks-cli");
+  writeFileSync(fake, `#!/bin/sh\nprintf '%s\\n' "$@" >> "${recLog}"\necho "$FAKE_OUT"\nexit \${FAKE_EXIT:-0}\n`);
+  chmodSync(fake, 0o755);
+  process.env.GXB_TASKS_CLI = fake;
+  process.env.FAKE_OUT = JSON.stringify({ ok: true, data: { id: "row1" } });
+  process.env.FAKE_EXIT = "0";
+  recStderr = [];
+  console.error = (s: string) => { recStderr.push(String(s)); };
   process.env.OUTLOOK_CLI_SEND_LOG = logPath;
   process.env.OUTLOOK_USER = "agent@example.test";
   setTransportForTests(async (path, options) => {
@@ -81,6 +95,8 @@ beforeEach(() => {
 
 after(() => {
   console.log = realLog;
+  console.error = realError;
+  delete process.env.GXB_TASKS_CLI;
   process.exit = realExit;
   setTransportForTests(null);
   delete process.env.OUTLOOK_USER;
@@ -197,6 +213,7 @@ test("reply --task: header in createReply, checked, thread kept, ids printed", a
   assert.ok(was("POST", /\/RDRAFT\/send$/));
   assert.deepEqual(last().data, {
     message: "Reply sent", internetMessageId: IMID, conversationId: "CONV9", id: "RDRAFT", task: "11498",
+    taskRecord: { recorded: true, id: "row1" },
   });
 });
 
@@ -253,4 +270,67 @@ test("drafts reply --task: header lost, the draft is deleted", async () => {
   keepHeaders = false;
   await assert.rejects(run("drafts", "reply", "--id", "MSG1", "--text", "x", "--task", "11498"), /exit 1/);
   assert.ok(was("DELETE", /\/messages\/RDRAFT$/));
+});
+
+// ---- recording the send on the task (--task) ----
+
+const recArgs = () => (existsSync(recLog) ? readFileSync(recLog, "utf8").trim().split("\n") : []);
+
+test("send --task records the internetMessageId, ids and recipient domains only", async () => {
+  await run("emails", "send", "--to", "Bob@Example.test,ann@gxb.vc", "--cc", "dan@Other.test", "--bcc", "hid@gxb.vc",
+    "--subject", SUBJECT, "--text", "hi", "--task", "#11498");
+  assert.deepEqual(recArgs(), [
+    "--profile", "email-recorder:outlook", "emails", "record", "11498", "--account", "outlook",
+    `--sent-message-id=${IMID}`, "--provider-message-id=NEW1", "--thread-id=CONV9",
+    "--recipient-domains=example.test,gxb.vc,other.test",
+  ]);
+  assert.ok(!recArgs().some((a) => /bob|ann|dan|hid/i.test(a)), "no address reaches the record call");
+  assert.deepEqual(last().data.taskRecord, { recorded: true, id: "row1" });
+  assert.ok(logRecs()[0].phase === "attempt");
+});
+
+test("send without --task calls nothing", async () => {
+  await run("emails", "send", "--to", "bob@example.test", "--subject", "s", "--text", "x");
+  assert.deepEqual(recArgs(), []);
+  assert.equal(last().data.taskRecord, undefined);
+});
+
+test("reply --task records the domains of the reply recipients, added ones included", async () => {
+  await run("emails", "reply", "--id", "MSG1", "--text", "x", "--cc", "added@Third.test", "--task", "11498");
+  const args = recArgs();
+  assert.ok(args.includes("11498"));
+  assert.ok(args.includes("--recipient-domains=example.test,third.test"));
+  assert.ok(args.includes(`--sent-message-id=${IMID}`));
+  assert.ok(args.includes("--thread-id=CONV9"));
+  assert.ok(!args.some((a) => /sender@|added@/.test(a)));
+});
+
+test("a failing tasks-cli is a warning: the send stands and the command succeeds", async () => {
+  process.env.FAKE_OUT = JSON.stringify({ ok: false, error: "Key is revoked", code: "unauthorized" });
+  process.env.FAKE_EXIT = "1";
+  await run("emails", "send", "--to", "bob@example.test", "--subject", "s", "--text", "x", "--task", "11498");
+  assert.ok(was("POST", /\/NEW1\/send$/));
+  const data = last().data;
+  assert.equal(last().ok, true);
+  assert.equal(data.message, "Email sent");
+  assert.equal(data.taskRecord.recorded, false);
+  assert.match(data.taskRecord.warning, /unauthorized/);
+  assert.ok(recStderr.some((l) => /Warning: .*The email was sent\./.test(l)));
+});
+
+test("garbage output and a missing tasks-cli are warnings too", async () => {
+  process.env.FAKE_OUT = "not json";
+  await run("emails", "send", "--to", "bob@example.test", "--subject", "s", "--text", "x", "--task", "11498");
+  assert.equal(last().data.taskRecord.recorded, false);
+  process.env.GXB_TASKS_CLI = "/nonexistent/tasks-cli";
+  lines = [];
+  await run("emails", "send", "--to", "bob@example.test", "--subject", "s", "--text", "x", "--task", "11498");
+  assert.equal(last().ok, true);
+  assert.equal(last().data.taskRecord.recorded, false);
+});
+
+test("a failed send records nothing", async () => {
+  sendError = new GraphError(400, "Graph API 400: bad");
+  await assert.rejects(run("emails", "send", "--to", "bob@example.test", "--subject", "s", "--text", "x", "--task", "11498"), /exit 1/);
+  assert.deepEqual(recArgs(), []);
 });

@@ -14,6 +14,7 @@ import { failCode } from "../sendlog.js";
 import { headersPath, pickHeaders } from "../headers.js";
 import { parseTask, taskHeaders, sendThroughDraft, sentIds } from "../senddraft.js";
 import { applyBodyFilesOrExit } from "../bodyfile.js";
+import { recordSend, recipientDomains } from "../record.js";
 
 const collect = (v: string, acc: string[]) => { acc.push(v); return acc; };
 
@@ -144,6 +145,7 @@ export function registerEmails(program: Command) {
         out({
           message: "Email sent",
           ...sentIds(sent),
+          ...(task ? { taskRecord: await recordSend(task, sent, recipientDomains(toRecipients, ccRecipients, bccRecipients)) } : {}),
           ...(attachPaths.length > 0 ? { attachments: loaded.map((a) => ({ name: a.name, size: a.size })) } : {}),
         });
       } catch (e: any) { err(e.message, failCode(e, "SEND_FAILED")); }
@@ -168,10 +170,11 @@ export function registerEmails(program: Command) {
       try {
         // Every reply goes through a draft: createReply(All) → [PATCH recipients] → attach → send,
         // still in the thread. No /reply or /replyAll call: they return no Message-ID.
-        const { attached, sent } = await replyWithRecipients({ ...opts, attach: opts.attach || [] });
+        const { attached, sent, recipients } = await replyWithRecipients({ ...opts, attach: opts.attach || [] });
         out({
           message: "Reply sent",
           ...sentIds(sent),
+          ...(sent.task ? { taskRecord: await recordSend(sent.task, sent, recipientDomains(recipients.to, recipients.cc, recipients.bcc)) } : {}),
           ...(attached.length > 0 ? { attachments: attached.map((a) => ({ name: a.name, size: a.size })) } : {}),
         });
       } catch (e: any) { err(e.message, failCode(e, "REPLY_FAILED")); }
