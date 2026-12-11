@@ -8,6 +8,7 @@ import { homedir } from "os";
 import { TOKENS_DIR } from "../config.js";
 import { GraphError, graphRawRequest, graphRequest, out, err } from "../graph.js";
 import { QuickXorHash } from "../quickxor.js";
+import { registerSharedFiles } from "../sharedfiles.js";
 
 // OneDrive and SharePoint files via Graph. Read: search, ls, info, get.
 // Upload: put, sync (needs Files.ReadWrite.All on top of Files.Read.All and
@@ -622,6 +623,7 @@ function writeSyncState(file: string, state: Record<string, SyncStateEntry>): vo
 
 export function registerFiles(program: Command) {
   const files = program.command("files").description("OneDrive and SharePoint files (read and upload)");
+  registerSharedFiles(files);
 
   files
     .command("search")
