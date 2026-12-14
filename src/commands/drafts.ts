@@ -2,7 +2,8 @@ import { Command } from "commander";
 import { graphRequest, out, err, owaUrl } from "../graph.js";
 import { loggedSend, failCode } from "../sendlog.js";
 import { applyBodyFilesOrExit } from "../bodyfile.js";
-import { parseTask, taskHeaders, ensureTaskHeader } from "../senddraft.js";
+import { parseTask, taskHeaders, ensureTaskHeader, TASK_HEADER } from "../senddraft.js";
+import { recordSend, recipientDomains } from "../record.js";
 import {
   loadAll,
   hasLarge,
@@ -21,6 +22,13 @@ async function ensureOrDelete(draftId: string, task: string): Promise<void> {
     try { await graphRequest(`/me/messages/${draftId}`, { method: "DELETE" }); } catch { /* ignore */ }
     throw e;
   }
+}
+
+// The task number in the draft's X-GXB-Task header, digits only. No header, or a bad value: undefined.
+function taskOfDraft(d: any): string | undefined {
+  const h = (d?.internetMessageHeaders || []).find((x: any) => String(x?.name).toLowerCase() === TASK_HEADER.toLowerCase());
+  if (!h) return undefined;
+  try { return parseTask(String(h.value)); } catch { return undefined; }
 }
 
 export function registerDrafts(program: Command) {
@@ -272,11 +280,24 @@ export function registerDrafts(program: Command) {
     .option("--at <time>", "Schedule: ISO time with offset, e.g. 2026-09-28T08:30:00-05:00. Exchange holds it in Outbox until then.")
     .action(async (opts) => {
       try {
-        // Read the draft's recipients and subject for the send log (never the body).
+        // Read the draft's recipients and subject for the send log (never the body), and its ids and
+        // headers for the task record (X-GXB-Task, set by drafts create/reply --task).
         let d: any = null;
         try {
-          d = await graphRequest(`/me/messages/${opts.id}?$select=subject,toRecipients,ccRecipients,bccRecipients`);
-        } catch { /* logged with nulls below */ }
+          d = await graphRequest(`/me/messages/${opts.id}?$select=subject,toRecipients,ccRecipients,bccRecipients,internetMessageId,conversationId,internetMessageHeaders`);
+        } catch {
+          /* logged with nulls below */
+          console.error("Warning: could not read the draft before sending. If it carries X-GXB-Task, nothing is recorded on the task. The send goes on.");
+        }
+        const task = taskOfDraft(d);
+        // After a good send: record it on the task. A failure is a warning, never a second send.
+        const record = async () => task && d
+          ? { taskRecord: await recordSend(
+              task,
+              { internetMessageId: d.internetMessageId, conversationId: d.conversationId ?? null, id: opts.id },
+              recipientDomains(d.toRecipients, d.ccRecipients, d.bccRecipients),
+            ) }
+          : {};
         const info = (kind: "draft_send" | "draft_send_scheduled") => ({
           kind,
           to: d ? d.toRecipients || [] : null,
@@ -300,12 +321,12 @@ export function registerDrafts(program: Command) {
           });
           await loggedSend(info("draft_send_scheduled"), () =>
             graphRequest(`/me/messages/${opts.id}/send`, { method: "POST" }));
-          out({ message: "Draft scheduled", sendAt: at.toISOString() });
+          out({ message: "Draft scheduled", sendAt: at.toISOString(), ...(await record()) });
           return;
         }
         await loggedSend(info("draft_send"), () =>
           graphRequest(`/me/messages/${opts.id}/send`, { method: "POST" }));
-        out({ message: "Draft sent" });
+        out({ message: "Draft sent", ...(await record()) });
       } catch (e: any) { err(e.message, failCode(e, "SEND_FAILED")); }
     });
 

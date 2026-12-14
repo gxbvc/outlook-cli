@@ -40,7 +40,7 @@ outlook-cli drafts forward --id MESSAGE_ID [--to "a@example.test"] [--html "<p>n
 outlook-cli drafts update --id DRAFT_ID [--to "..."] [--subject "..."] [--text "..."] [--cc "..."] [--bcc "..."] [--attach PATH ...]
 outlook-cli drafts attach --id DRAFT_ID --file PATH [--file PATH ...]
 outlook-cli drafts detach --id DRAFT_ID --attachment-id ATT_ID
-outlook-cli drafts send --id DRAFT_ID
+outlook-cli drafts send --id DRAFT_ID  # a draft with X-GXB-Task (made with drafts create/reply --task N) is recorded on that task after the send, like emails send; prints taskRecord; a record failure is a stderr Warning and never sends twice
 outlook-cli drafts send --id DRAFT_ID --at 2026-09-28T08:30:00-05:00  # Exchange sends it then; the draft keeps its id until then, so drafts delete cancels it
 outlook-cli drafts delete --id DRAFT_ID
 outlook-cli drafts url --id DRAFT_ID                 # OWA browser URL that opens the draft

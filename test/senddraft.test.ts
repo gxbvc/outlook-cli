@@ -22,6 +22,7 @@ let drafts: Record<string, any> = {};
 let keepHeaders = true;       // false: Graph drops internetMessageHeaders (create and PATCH)
 let withImid = true;          // false: drafts come back with no internetMessageId
 let sendError: Error | null = null;
+let failRead = false;         // true: GET of a draft fails (the read before drafts send)
 let recLog = "";               // the fake tasks-cli appends its arguments here, one per line
 let recStderr: string[] = [];
 const realError = console.error;
@@ -54,6 +55,7 @@ beforeEach(() => {
   keepHeaders = true;
   withImid = true;
   sendError = null;
+  failRead = false;
   const tmp = mkdtempSync(join(tmpdir(), "olsd-test-"));
   logPath = join(tmp, "state", "sends.jsonl");
   // A fake tasks-cli: logs its arguments and prints FAKE_OUT (default: a recorded row), exits FAKE_EXIT.
@@ -80,6 +82,7 @@ beforeEach(() => {
       return null;
     }
     const m = p.match(/^\/me\/messages\/([^/?]+)(\?.*)?$/);
+    if (m && method === "GET" && failRead) throw new Error("Graph read failed");
     if (m && method === "GET") return drafts[m[1]] ?? { id: m[1] };
     if (m && method === "PATCH") {
       const d = drafts[m[1]];
@@ -332,5 +335,83 @@ test("garbage output and a missing tasks-cli are warnings too", async () => {
 test("a failed send records nothing", async () => {
   sendError = new GraphError(400, "Graph API 400: bad");
   await assert.rejects(run("emails", "send", "--to", "bob@example.test", "--subject", "s", "--text", "x", "--task", "11498"), /exit 1/);
+  assert.deepEqual(recArgs(), []);
+});
+
+// ---- drafts send records the send on the task (header X-GXB-Task on the draft) ----
+
+const sends = () => calls.filter((c) => c.method === "POST" && /\/send$/.test(c.path)).length;
+
+test("drafts send: a draft with X-GXB-Task records once, ids and domains only", async () => {
+  await run("drafts", "create", "--to", "Bob@Example.test", "--cc", "dan@Other.test", "--subject", "s", "--text", "x", "--task", "123");
+  lines = [];
+  await run("drafts", "send", "--id", "NEW1");
+  assert.equal(sends(), 1);
+  assert.deepEqual(recArgs(), [
+    "--profile", "email-recorder:outlook", "emails", "record", "123", "--account", "outlook",
+    `--sent-message-id=${IMID}`, "--provider-message-id=NEW1", "--thread-id=CONV9",
+    "--recipient-domains=example.test,other.test",
+  ]);
+  assert.ok(!recArgs().some((a) => /bob|dan/i.test(a)), "no address reaches the record call");
+  assert.equal(last().data.message, "Draft sent");
+  assert.deepEqual(last().data.taskRecord, { recorded: true, id: "row1" });
+});
+
+test("drafts send: a draft with no header records nothing and prints no taskRecord", async () => {
+  await run("drafts", "create", "--to", "bob@example.test", "--subject", "s", "--text", "x");
+  lines = [];
+  await run("drafts", "send", "--id", "NEW1");
+  assert.equal(sends(), 1);
+  assert.deepEqual(recArgs(), []);
+  assert.deepEqual(last().data, { message: "Draft sent" });
+});
+
+test("drafts send: a header that is not a task number records nothing", async () => {
+  await run("drafts", "create", "--to", "bob@example.test", "--subject", "s", "--text", "x", "--task", "123");
+  drafts.NEW1.internetMessageHeaders = [{ name: "X-GXB-Task", value: "12 34" }];
+  await run("drafts", "send", "--id", "NEW1");
+  assert.equal(sends(), 1);
+  assert.deepEqual(recArgs(), []);
+});
+
+test("drafts send: tasks-cli fails, the send stands once, warning on stderr, recorded false", async () => {
+  process.env.FAKE_OUT = JSON.stringify({ ok: false, error: "Key is revoked", code: "unauthorized" });
+  process.env.FAKE_EXIT = "1";
+  await run("drafts", "create", "--to", "bob@example.test", "--subject", "s", "--text", "x", "--task", "123");
+  lines = [];
+  await run("drafts", "send", "--id", "NEW1");
+  assert.equal(sends(), 1);
+  assert.equal(last().ok, true);
+  assert.equal(last().data.taskRecord.recorded, false);
+  assert.ok(recStderr.some((l) => /Warning: .*The email was sent\./.test(l)));
+  assert.equal(recArgs().filter((a) => a === "record").length, 1, "one try, no retry");
+});
+
+test("drafts send: the read before the send fails, the send still happens once, warning printed, no record", async () => {
+  await run("drafts", "create", "--to", "bob@example.test", "--subject", "s", "--text", "x", "--task", "123");
+  lines = [];
+  failRead = true;
+  await run("drafts", "send", "--id", "NEW1");
+  assert.equal(sends(), 1);
+  assert.deepEqual(recArgs(), []);
+  assert.ok(recStderr.some((l) => /could not read the draft before sending/.test(l)));
+  assert.equal(last().data.taskRecord, undefined);
+});
+
+test("drafts send --at: records after the schedule call, same rule", async () => {
+  await run("drafts", "create", "--to", "bob@example.test", "--subject", "s", "--text", "x", "--task", "123");
+  lines = [];
+  const at = new Date(Date.now() + 3600_000).toISOString();
+  await run("drafts", "send", "--id", "NEW1", "--at", at);
+  assert.equal(sends(), 1);
+  assert.equal(last().data.message, "Draft scheduled");
+  assert.deepEqual(last().data.taskRecord, { recorded: true, id: "row1" });
+  assert.ok(recArgs().includes("123"));
+});
+
+test("drafts send: a failed send (4xx) records nothing", async () => {
+  await run("drafts", "create", "--to", "bob@example.test", "--subject", "s", "--text", "x", "--task", "123");
+  sendError = new GraphError(400, "Graph API 400: bad");
+  await assert.rejects(run("drafts", "send", "--id", "NEW1"), /exit 1/);
   assert.deepEqual(recArgs(), []);
 });
