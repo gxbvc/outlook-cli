@@ -196,6 +196,98 @@ export function scheduleRequest(addresses: string[], start: string, end: string,
   };
 }
 
+// ---- Recurrence ----
+export class RecurrenceError extends Error {
+  code: string;
+  constructor(message: string, code: string) { super(message); this.code = code; }
+}
+
+const RECURRENCE_TYPES: Record<string, { type: string; interval: number }> = {
+  daily:    { type: "daily",   interval: 1 },
+  weekly:   { type: "weekly",  interval: 1 },
+  biweekly: { type: "weekly",  interval: 2 },
+  monthly:  { type: "absoluteMonthly", interval: 1 },
+  yearly:   { type: "absoluteYearly",  interval: 1 },
+};
+
+function isRealDate(s: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const d = new Date(`${s}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+}
+
+export function parseUntilDate(value: string): string {
+  const s = String(value).trim();
+  if (!isRealDate(s)) throw new RecurrenceError(`--recurrence-until "${value}" is not a date: use YYYY-MM-DD`, "INVALID_RECURRENCE_UNTIL");
+  return s;
+}
+
+export function parseOccurrenceCount(value: string): number {
+  const s = String(value).trim();
+  const n = Number(s);
+  if (!/^\d+$/.test(s) || !Number.isSafeInteger(n) || n < 1 || n > 999) {
+    throw new RecurrenceError(`--recurrence-count "${value}" must be a whole number from 1 to 999`, "INVALID_RECURRENCE_COUNT");
+  }
+  return n;
+}
+
+export interface RecurrenceInput {
+  recurrence?: string;
+  days?: string;
+  until?: string;
+  count?: string;
+  start: string;   // the event's start (ISO); its date is the range startDate
+  tz: string;      // the event's time zone
+}
+
+// Graph patternedRecurrence for `calendar create`, or undefined when no --recurrence is given.
+// Range: noEnd (default, as before), endDate (--recurrence-until, inclusive) or numbered (--recurrence-count).
+export function buildRecurrence({ recurrence, days, until, count, start, tz }: RecurrenceInput) {
+  if (!recurrence) {
+    if (until !== undefined || count !== undefined || days !== undefined) {
+      const flag = until !== undefined ? "--recurrence-until" : count !== undefined ? "--recurrence-count" : "--recurrence-days";
+      throw new RecurrenceError(`${flag} needs --recurrence`, "RECURRENCE_REQUIRED");
+    }
+    return undefined;
+  }
+  if (until !== undefined && count !== undefined) {
+    throw new RecurrenceError("Use --recurrence-until or --recurrence-count, not both", "CONFLICTING_FLAGS");
+  }
+  const r = RECURRENCE_TYPES[recurrence.toLowerCase()];
+  if (!r) throw new RecurrenceError(`Unknown recurrence type: ${recurrence}`, "INVALID_RECURRENCE");
+  const startDate = start.split("T")[0];
+  const daysOfWeek = days ? days.split(",").map((d) => d.trim().toLowerCase()).filter(Boolean) : undefined;
+  let range: any = { type: "noEnd", startDate };
+  if (until !== undefined) {
+    const endDate = parseUntilDate(until);
+    if (endDate < startDate) {
+      throw new RecurrenceError(`--recurrence-until ${endDate} is before the first day ${startDate}`, "UNTIL_BEFORE_START");
+    }
+    range = { type: "endDate", startDate, endDate, recurrenceTimeZone: tz };
+  } else if (count !== undefined) {
+    range = { type: "numbered", startDate, numberOfOccurrences: parseOccurrenceCount(count), recurrenceTimeZone: tz };
+  }
+  return {
+    pattern: { type: r.type, interval: r.interval, ...(daysOfWeek ? { daysOfWeek } : {}) },
+    range,
+  };
+}
+
+// Recurrence for `calendar update --recurrence-until`: keep the series' own pattern and start date, change only the end.
+export function endSeriesRecurrence(current: any, until: string) {
+  const rec = current?.recurrence;
+  if (!rec || !rec.pattern || !rec.range) {
+    throw new RecurrenceError("This event has no recurrence (use the series id, not a single event or one occurrence). Nothing changed", "NOT_A_SERIES");
+  }
+  const endDate = parseUntilDate(until);
+  const startDate = rec.range.startDate;
+  if (startDate && endDate < startDate) {
+    throw new RecurrenceError(`--recurrence-until ${endDate} is before the series start ${startDate}`, "UNTIL_BEFORE_START");
+  }
+  const { numberOfOccurrences, ...keep } = rec.range;
+  return { pattern: rec.pattern, range: { ...keep, type: "endDate", endDate } };
+}
+
 function tzHeaders(tz: string) {
   return { Prefer: `outlook.timezone="${tz}"` };
 }
@@ -334,9 +426,15 @@ export function registerCalendar(program: Command) {
     .option("--all-day", "All-day event")
     .option("--recurrence <type>", "Recurrence type: daily, weekly, biweekly, monthly, yearly")
     .option("--recurrence-days <days>", "Comma-separated days for weekly recurrence (e.g. monday,tuesday)")
+    .option("--recurrence-until <date>", "Last day of the series, YYYY-MM-DD, inclusive (needs --recurrence; not with --recurrence-count). Without it or --recurrence-count the series never ends")
+    .option("--recurrence-count <n>", "Number of occurrences (needs --recurrence; not with --recurrence-until)")
     .action(async (opts) => {
       try {
         const tz = opts.tz || DEFAULT_TZ;
+        const recurrence = buildRecurrence({
+          recurrence: opts.recurrence, days: opts.recurrenceDays, until: opts.recurrenceUntil,
+          count: opts.recurrenceCount, start: opts.start, tz,
+        });
         const event: any = {
           subject: opts.subject,
           start: { dateTime: opts.start, timeZone: tz },
@@ -356,32 +454,7 @@ export function registerCalendar(program: Command) {
           event.onlineMeetingProvider = "teamsForBusiness";
         }
         if (opts.allDay) event.isAllDay = true;
-        if (opts.recurrence) {
-          const typeMap: Record<string, { type: string; interval: number }> = {
-            daily:    { type: "daily",   interval: 1 },
-            weekly:   { type: "weekly",  interval: 1 },
-            biweekly: { type: "weekly",  interval: 2 },
-            monthly:  { type: "absoluteMonthly", interval: 1 },
-            yearly:   { type: "absoluteYearly",  interval: 1 },
-          };
-          const r = typeMap[opts.recurrence.toLowerCase()];
-          if (!r) err(`Unknown recurrence type: ${opts.recurrence}`, "INVALID_RECURRENCE");
-          const startDate = opts.start.split("T")[0];
-          const daysOfWeek = opts.recurrenceDays
-            ? opts.recurrenceDays.split(",").map((d: string) => d.trim().toLowerCase())
-            : undefined;
-          event.recurrence = {
-            pattern: {
-              type: r.type,
-              interval: r.interval,
-              ...(daysOfWeek ? { daysOfWeek } : {}),
-            },
-            range: {
-              type: "noEnd",
-              startDate,
-            },
-          };
-        }
+        if (recurrence) event.recurrence = recurrence;
 
         const create = () => graphRequest("/me/events", {
           method: "POST",
@@ -400,7 +473,43 @@ export function registerCalendar(program: Command) {
             }, create)
           : await create();
         out(data);
-      } catch (e: any) { err(e.message, failCode(e, "CREATE_FAILED")); }
+      } catch (e: any) {
+        if (e instanceof RecurrenceError) err(e.message, e.code);
+        err(e.message, failCode(e, "CREATE_FAILED"));
+      }
+    });
+
+  calendar
+    .command("occurrences")
+    .description("List the occurrences of a recurring series with their ids (Graph GET /me/events/{id}/instances). " +
+      "Give one occurrence id to `calendar delete` or `calendar cancel` to remove that one day. Read only: sends nothing")
+    .argument("[seriesId]", "Series (master) event id")
+    .option("--id <id>", "Series event id (same as the argument)")
+    .requiredOption("--from <date>", "First day or ISO datetime, e.g. 2026-12-21")
+    .requiredOption("--to <date>", "Last day or ISO datetime, e.g. 2026-12-31 (a bare date means the end of that day)")
+    .option("--tz <tz>", "IANA timezone for --from/--to and the returned times (defaults to OUTLOOK_DEFAULT_TZ)")
+    .option("--limit <n>", "Max results", "100")
+    .action(async (seriesId, opts) => {
+      try {
+        const tz = opts.tz || DEFAULT_TZ;
+        const id = seriesId || opts.id;
+        if (!id) return err("Give the series id: calendar occurrences SERIES_ID --from DATE --to DATE", "MISSING_ID");
+        const bound = (v: string, fallback: string) => (/^\d{4}-\d{2}-\d{2}$/.test(v) ? `${v}T${fallback}` : v);
+        const params = new URLSearchParams({
+          startDateTime: bound(opts.from, "00:00:00"),
+          endDateTime: bound(opts.to, "23:59:59"),
+          $top: opts.limit,
+        });
+        params.append("$select", "id,subject,start,end,type,isCancelled,seriesMasterId");
+        params.append("$orderby", "start/dateTime");
+        const data = await graphRequest(`/me/events/${id}/instances?${params.toString()}`, { headers: tzHeaders(tz) });
+        out({
+          occurrences: data.value,
+          nextPage: data["@odata.nextLink"] || null,
+          count: data.value.length,
+          timezone: tz,
+        });
+      } catch (e: any) { err(e.message, "OCCURRENCES_FAILED"); }
     });
 
   calendar
@@ -422,10 +531,22 @@ export function registerCalendar(program: Command) {
     .option("--remove-attendees <addresses>", "Remove these guests (comma-separated; each must be on the event). Needs --yes")
     .option("--yes", "Confirm removals from --replace-attendees or --remove-attendees")
     .option("--online", "Convert to an online (Teams) meeting")
+    .option("--recurrence-until <date>", "End an existing series after this day (YYYY-MM-DD, inclusive). Use the SERIES id. Keeps the pattern and start date. " +
+      "Graph tells the attendees the series changed (the meeting is sent again as an update). Days you removed earlier may need a check with `calendar occurrences`")
     .action(async (opts) => {
       try {
         const tz = opts.tz || DEFAULT_TZ;
         const patch: any = {};
+        if (opts.recurrenceUntil !== undefined) {
+          parseUntilDate(opts.recurrenceUntil);
+          let master: any;
+          try {
+            master = await graphRequest(`/me/events/${opts.id}?$select=recurrence`, { headers: tzHeaders(tz) });
+          } catch (e: any) {
+            throw new RecurrenceError(`Could not read the event's recurrence (${e.message}); nothing changed`, "GET_FAILED");
+          }
+          patch.recurrence = endSeriesRecurrence(master, opts.recurrenceUntil);
+        }
         let plan: AttendeePlan | null = null;
         const touchesAttendees = opts.attendees !== undefined || opts.optionalAttendees !== undefined ||
           opts.removeAttendees !== undefined || opts.replaceAttendees;
@@ -488,14 +609,16 @@ export function registerCalendar(program: Command) {
         }));
         out(plan ? { ...(data || {}), attendee_changes: summaryOf(plan) } : data);
       } catch (e: any) {
-        if (e instanceof AttendeeError) err(e.message, e.code);
+        if (e instanceof AttendeeError || e instanceof RecurrenceError) err(e.message, e.code);
         err(e.message, failCode(e, "UPDATE_FAILED"));
       }
     });
 
   calendar
     .command("delete")
-    .description("Delete a calendar event (if you organize a meeting with attendees, Graph sends them a cancellation; logged in the send log)")
+    .description("Delete a calendar event (if you organize a meeting with attendees, Graph sends them a cancellation; logged in the send log). " +
+      "With an OCCURRENCE id (from `calendar occurrences`) only that one day is removed from the series: attendees get a cancellation for that day only and the other days stay. " +
+      "With the SERIES id the whole series is deleted")
     .requiredOption("--id <id>", "Event ID")
     .action(async (opts) => {
       try {

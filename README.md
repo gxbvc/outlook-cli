@@ -71,13 +71,23 @@ CLI tool for interacting with Microsoft Outlook email via the Microsoft Graph AP
 ### Calendar
 - `outlook-cli calendar list [--today] [--start ISO] [--end ISO] [--limit N] [--search Q] [--tz TZ]` — List events
 - `outlook-cli calendar get --id EVENT_ID` — Get a single event
-- `outlook-cli calendar create --subject SUBJ --start ISO --end ISO [--tz TZ] [--location LOC] [--html HTML | --body TEXT] [--attendees "a@example.test,c@example.test"] [--resources "room@example.test"] [--online] [--all-day]` — Create event; `--resources` invites room mailboxes as attendee type `resource`
+- `outlook-cli calendar create --subject SUBJ --start ISO --end ISO [--tz TZ] [--location LOC] [--html HTML | --body TEXT] [--attendees "a@example.test,c@example.test"] [--resources "room@example.test"] [--online] [--all-day] [--recurrence daily|weekly|biweekly|monthly|yearly] [--recurrence-days monday,friday] [--recurrence-until YYYY-MM-DD | --recurrence-count N]` — Create event; `--resources` invites room mailboxes as attendee type `resource`. `--recurrence-until` (last day, inclusive) and `--recurrence-count` need `--recurrence` and exclude each other; with neither the series never ends
 - `outlook-cli calendar schedule --addresses "room@example.test,b@example.test" --start ISO --end ISO [--tz TZ] [--interval 30]` — Free/busy for mailboxes or rooms (Graph `POST /me/calendar/getSchedule`): `schedules[].availabilityView` (0 free, 1 tentative, 2 busy, 3 away, 4 working elsewhere) and `scheduleItems`
-- `outlook-cli calendar update --id ID [--subject ...] [--start ...] [--end ...] [--location ...] [--html ...] [--attendees ...] [--optional-attendees ...] [--replace-attendees] [--remove-attendees ...] [--yes]` — Update event. Attendee flags merge into the current guest list (nobody is removed). Removing guests needs `--replace-attendees` or `--remove-attendees` plus `--yes`; without `--yes` it prints the removal list and exits non-zero without patching. Rooms and the organizer are kept
-- `outlook-cli calendar delete --id ID` — Delete event. Not silent when you organize a meeting with attendees: Graph sends them (and any room) a cancellation. Logged in the send log as `event_delete`. Use `calendar cancel` to add a comment
+- `outlook-cli calendar occurrences SERIES_ID --from YYYY-MM-DD --to YYYY-MM-DD [--tz TZ] [--limit N]` — List a series' occurrences with their ids (Graph `GET /me/events/{id}/instances`). Read only. Give one id to `calendar delete` or `calendar cancel` to remove that day
+- `outlook-cli calendar update --id ID [--subject ...] [--start ...] [--end ...] [--location ...] [--html ...] [--attendees ...] [--optional-attendees ...] [--replace-attendees] [--remove-attendees ...] [--yes] [--recurrence-until YYYY-MM-DD]` — Update event. `--recurrence-until` (use the series id) ends a series after that day and keeps its pattern; attendees get an update. Attendee flags merge into the current guest list (nobody is removed). Removing guests needs `--replace-attendees` or `--remove-attendees` plus `--yes`; without `--yes` it prints the removal list and exits non-zero without patching. Rooms and the organizer are kept
+- `outlook-cli calendar delete --id ID` — Delete event. Not silent when you organize a meeting with attendees: Graph sends them (and any room) a cancellation. Logged in the send log as `event_delete`. With an occurrence id it removes that one day only: attendees get a cancellation for that day and the other days stay. Use `calendar cancel` to add a comment
 - `outlook-cli calendar cancel --id ID [--comment TEXT]` — Cancel an event you organize and notify the attendees and rooms (Graph `POST /me/events/{id}/cancel`)
 - `outlook-cli calendar respond --id ID --response accept|decline|tentative [--comment TEXT] [--no-notify]` — Answer a meeting invite (Graph `POST /me/events/{id}/accept`, `/decline` or `/tentativelyAccept`). It is a send: the organizer gets an email unless `--no-notify`. Refused when you organize the event, on a bad `--response`, or a comment over 2000 characters. Logged as `calendar_respond`; the comment text is never logged
 - `outlook-cli calendar forward --id ID --to ADDRESSES [--comment TEXT]` — Forward a meeting invite (Graph `POST /me/events/{id}/forward`). It sends at once; the organizer is told. The comment ends with the agent footer
+
+Example: one series for weekdays at noon, Dec 21 to Dec 31, with Dec 25 removed:
+
+```bash
+outlook-cli calendar create --subject "Standup" --start 2026-12-21T12:00:00 --end 2026-12-21T12:30:00 --tz America/Chicago \
+  --recurrence weekly --recurrence-days monday,tuesday,wednesday,thursday,friday --recurrence-until 2026-12-31
+outlook-cli calendar occurrences SERIES_ID --from 2026-12-21 --to 2026-12-31   # find the Dec 25 id
+outlook-cli calendar delete --id OCCURRENCE_ID                                 # removes Dec 25 only
+```
 
 Timezone defaults to `OUTLOOK_DEFAULT_TZ` (`America/Chicago` if unset). Override per-call with `--tz`. `--today` uses start/end-of-day in the chosen timezone and expands recurrences via `/me/calendarView`.
 

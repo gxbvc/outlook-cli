@@ -402,3 +402,131 @@ test("create still sends the attendee list as given (unchanged)", async () => {
     { emailAddress: { address: "o@x.example.test" }, type: "optional" },
   ]);
 });
+
+// ---- recurrence end, occurrences, end a series early (Graph mocked; nothing is sent) ----
+const WEEKDAYS = "monday,tuesday,wednesday,thursday,friday";
+const createWeekdays = (...extra: string[]) => run("create", "--subject", "Standup", "--start", "2026-12-21T12:00:00",
+  "--end", "2026-12-21T12:30:00", "--tz", "America/Chicago", "--recurrence", "weekly", "--recurrence-days", WEEKDAYS, ...extra);
+
+test("create --recurrence without an end keeps noEnd (old behaviour)", async () => {
+  await createWeekdays();
+  assert.deepEqual(calls[0].body.recurrence, {
+    pattern: { type: "weekly", interval: 1, daysOfWeek: WEEKDAYS.split(",") },
+    range: { type: "noEnd", startDate: "2026-12-21" },
+  });
+});
+
+test("create --recurrence-until maps to range endDate with the start date and time zone", async () => {
+  await createWeekdays("--recurrence-until", "2026-12-31");
+  assert.deepEqual(calls[0].body.recurrence.range,
+    { type: "endDate", startDate: "2026-12-21", endDate: "2026-12-31", recurrenceTimeZone: "America/Chicago" });
+});
+
+test("create --recurrence-count maps to range numbered", async () => {
+  await createWeekdays("--recurrence-count", "8");
+  assert.deepEqual(calls[0].body.recurrence.range,
+    { type: "numbered", startDate: "2026-12-21", numberOfOccurrences: 8, recurrenceTimeZone: "America/Chicago" });
+});
+
+test("create: until and count together are refused, nothing is posted", async () => {
+  await runExpectingExit("create", "--subject", "S", "--start", "2026-12-21T12:00:00", "--end", "2026-12-21T12:30:00",
+    "--recurrence", "daily", "--recurrence-until", "2026-12-31", "--recurrence-count", "3");
+  assert.equal(calls.length, 0);
+  assert.equal(JSON.parse(lines[0]).code, "CONFLICTING_FLAGS");
+});
+
+test("create: --recurrence-until or --recurrence-count without --recurrence is refused", async () => {
+  for (const flag of [["--recurrence-until", "2026-12-31"], ["--recurrence-count", "3"]]) {
+    lines = [];
+    await runExpectingExit("create", "--subject", "S", "--start", "2026-12-21T12:00:00", "--end", "2026-12-21T12:30:00", ...flag);
+    assert.equal(JSON.parse(lines[0]).code, "RECURRENCE_REQUIRED");
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("create: bad until date, until before the start, bad count are refused", async () => {
+  const cases: [string[], string][] = [
+    [["--recurrence-until", "2026-02-30"], "INVALID_RECURRENCE_UNTIL"],
+    [["--recurrence-until", "12/31/2026"], "INVALID_RECURRENCE_UNTIL"],
+    [["--recurrence-until", "2026-12-20"], "UNTIL_BEFORE_START"],
+    [["--recurrence-count", "0"], "INVALID_RECURRENCE_COUNT"],
+    [["--recurrence-count", "2.5"], "INVALID_RECURRENCE_COUNT"],
+  ];
+  for (const [flag, code] of cases) {
+    lines = [];
+    await runExpectingExit("create", "--subject", "S", "--start", "2026-12-21T12:00:00", "--end", "2026-12-21T12:30:00",
+      "--recurrence", "daily", ...flag);
+    assert.equal(JSON.parse(lines[0]).code, code, flag.join(" "));
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("occurrences lists the series instances with ids: GET only, window and time zone set", async () => {
+  setTransportForTests(async (path, options) => {
+    calls.push({ path, method: String(options.method || "GET"), body: undefined, headers: options.headers });
+    return { value: [
+      { id: "OCC1", subject: "Standup", type: "occurrence", start: { dateTime: "2026-12-24T12:00:00.0000000", timeZone: "America/Chicago" } },
+      { id: "OCC2", subject: "Standup", type: "occurrence", start: { dateTime: "2026-12-25T12:00:00.0000000", timeZone: "America/Chicago" } },
+    ] };
+  });
+  await run("occurrences", "SER1", "--from", "2026-12-21", "--to", "2026-12-31", "--tz", "America/Chicago");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, "GET");
+  const url = new URL(calls[0].path, "https://graph.test");
+  assert.equal(url.pathname, "/me/events/SER1/instances");
+  assert.equal(url.searchParams.get("startDateTime"), "2026-12-21T00:00:00");
+  assert.equal(url.searchParams.get("endDateTime"), "2026-12-31T23:59:59");
+  assert.equal(calls[0].headers.Prefer, 'outlook.timezone="America/Chicago"');
+  const result = JSON.parse(lines[0]);
+  assert.equal(result.ok, true);
+  assert.equal(result.data.count, 2);
+  assert.equal(result.data.occurrences[1].id, "OCC2");
+});
+
+test("delete with an occurrence id sends one DELETE for that occurrence only", async () => {
+  await run("delete", "--id", "OCC2");
+  assert.deepEqual(calls.map((c) => `${c.method} ${c.path}`), ["DELETE /me/events/OCC2"]);
+});
+
+const seriesEvent = (range: any) => ({
+  recurrence: { pattern: { type: "weekly", interval: 1, daysOfWeek: ["monday", "friday"] }, range },
+});
+
+test("update --recurrence-until reads the series and patches only recurrence: same pattern, new end", async () => {
+  serveEvent(seriesEvent({ type: "noEnd", startDate: "2026-12-21", recurrenceTimeZone: "Central Standard Time" }));
+  await run("update", "--id", "EVT1", "--recurrence-until", "2026-12-28");
+  assert.deepEqual(calls.map((c) => `${c.method} ${c.path.split("?")[0]}`), ["GET /me/events/EVT1", "PATCH /me/events/EVT1"]);
+  assert.deepEqual(calls[1].body, { recurrence: {
+    pattern: { type: "weekly", interval: 1, daysOfWeek: ["monday", "friday"] },
+    range: { type: "endDate", startDate: "2026-12-21", endDate: "2026-12-28", recurrenceTimeZone: "Central Standard Time" },
+  } });
+});
+
+test("update --recurrence-until on a numbered series drops numberOfOccurrences", async () => {
+  serveEvent(seriesEvent({ type: "numbered", startDate: "2026-12-21", numberOfOccurrences: 20 }));
+  await run("update", "--id", "EVT1", "--recurrence-until", "2026-12-28");
+  assert.deepEqual(patches()[0].body.recurrence.range, { type: "endDate", startDate: "2026-12-21", endDate: "2026-12-28" });
+});
+
+test("update --recurrence-until on a non-series, a date before the start, or a bad date: no PATCH", async () => {
+  serveEvent({ id: "EVT1" });
+  await runExpectingExit("update", "--id", "EVT1", "--recurrence-until", "2026-12-28");
+  assert.equal(JSON.parse(lines[0]).code, "NOT_A_SERIES");
+
+  lines = [];
+  serveEvent(seriesEvent({ type: "noEnd", startDate: "2026-12-21" }));
+  await runExpectingExit("update", "--id", "EVT1", "--recurrence-until", "2026-12-20");
+  assert.equal(JSON.parse(lines[0]).code, "UNTIL_BEFORE_START");
+
+  lines = [];
+  await runExpectingExit("update", "--id", "EVT1", "--recurrence-until", "soon");
+  assert.equal(JSON.parse(lines[0]).code, "INVALID_RECURRENCE_UNTIL");
+  assert.equal(patches().length, 0);
+});
+
+test("update --recurrence-until: read failure means no PATCH (fail closed)", async () => {
+  serveEvent(new Error("Graph API 503"));
+  await runExpectingExit("update", "--id", "EVT1", "--recurrence-until", "2026-12-28");
+  assert.equal(patches().length, 0);
+  assert.equal(JSON.parse(lines[0]).code, "GET_FAILED");
+});

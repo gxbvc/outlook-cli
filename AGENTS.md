@@ -53,14 +53,16 @@ outlook-cli folders create --name "My Folder" [--parent PARENT_ID]
 outlook-cli calendar list [--today] [--start ISO] [--end ISO] [--limit 50] [--search "query"] [--tz "America/Chicago"]
 outlook-cli calendar get --id EVENT_ID [--tz TZ]
 outlook-cli calendar schedule --addresses "room@example.test,b@example.test" --start ISO --end ISO [--tz TZ] [--interval 30]  # free/busy (getSchedule): availabilityView 0 free, 2 busy
-outlook-cli calendar create --subject "..." --start ISO --end ISO [--tz TZ] [--location "..."] [--html "<p>...</p>" | --body "..."] [--attendees "a@example.test,c@example.test"] [--optional-attendees "e@example.test"] [--resources "room@example.test"] [--online] [--all-day] [--recurrence daily|weekly|biweekly|monthly|yearly] [--recurrence-days monday,tuesday]
-outlook-cli calendar update --id EVENT_ID [--subject "..."] [--start ISO] [--end ISO] [--tz TZ] [--location "..."] [--html "..." | --body "..."] [--attendees "..."] [--optional-attendees "..."] [--replace-attendees] [--remove-attendees "..."] [--yes] [--online]
+outlook-cli calendar create --subject "..." --start ISO --end ISO [--tz TZ] [--location "..."] [--html "<p>...</p>" | --body "..."] [--attendees "a@example.test,c@example.test"] [--optional-attendees "e@example.test"] [--resources "room@example.test"] [--online] [--all-day] [--recurrence daily|weekly|biweekly|monthly|yearly] [--recurrence-days monday,tuesday] [--recurrence-until YYYY-MM-DD | --recurrence-count N]  # until/count need --recurrence, not both; neither = never ends. Send ONE series, not many single events
+outlook-cli calendar occurrences SERIES_ID --from YYYY-MM-DD --to YYYY-MM-DD [--tz TZ] [--limit 100]  # read only: lists a series' occurrences with ids (Graph /instances); pass one id to calendar delete or cancel to remove that day
+outlook-cli calendar update --id EVENT_ID [--subject "..."] [--start ISO] [--end ISO] [--tz TZ] [--location "..."] [--html "..." | --body "..."] [--attendees "..."] [--optional-attendees "..."] [--replace-attendees] [--remove-attendees "..."] [--yes] [--online] [--recurrence-until YYYY-MM-DD]
+# update --recurrence-until: SERIES id only; keeps pattern and start date, sets the last day (inclusive). Attendees get an update for the series. Check the days you removed earlier with calendar occurrences after.
 # update: attendee flags merge. The CLI reads the event's current guests first and adds the addresses you give; nobody is removed, rooms and response statuses stay. An existing guest named with the other flag changes type (printed).
 # Removal needs --replace-attendees or --remove-attendees plus --yes. Without --yes it prints the removal list and final list and exits non-zero without patching.
 # --replace-attendees keeps the organizer and rooms; --remove-attendees of an address not on the event is an error. If the read fails or the event has no attendees field, nothing is patched.
 # Every attendee change prints data.attendee_changes: {added, type_changed, removed, kept_count} (addresses only).
-outlook-cli calendar delete --id EVENT_ID              # NOT silent when you organize a meeting with attendees: Graph sends them a cancellation. Logged in the send log (event_delete)
-outlook-cli calendar cancel --id EVENT_ID [--comment "..."]  # Organizer only; sends cancellation to attendees. Occurrence ID cancels one instance
+outlook-cli calendar delete --id EVENT_ID              # NOT silent when you organize a meeting with attendees: Graph sends them a cancellation. An OCCURRENCE id removes that one day only (attendees get a cancellation for that day; other days stay); the SERIES id deletes the whole series. Logged in the send log (event_delete)
+outlook-cli calendar cancel --id EVENT_ID [--comment "..."]  # Organizer only; sends cancellation to attendees. Occurrence ID cancels one instance (use this to add a comment)
 outlook-cli calendar forward --id EVENT_ID --to "a@example.test,c@example.test" [--comment "..."]  # Graph /forward: SENDS the invite now (organizer is told); comment gets the agent footer; occurrence ID forwards one instance. A send: needs approval like any email
 
 outlook-cli calendar respond --id EVENT_ID --response accept|decline|tentative [--comment "..."] [--no-notify]  # Graph /accept, /decline, /tentativelyAccept. A SEND: emails the organizer unless --no-notify. Reads the event first; refused when you organize it (IS_ORGANIZER), on a bad --response, a missing --id, or a comment over 2000 characters. The comment gets the agent footer when notifying. Logged as calendar_respond (comment text never logged). Occurrence ID answers one instance
@@ -124,6 +126,12 @@ outlook-cli drafts create --to "alice@example.test" --subject "Draft" --text "WI
 # Open a draft in the browser. `drafts create` returns the same link as `owaUrl`.
 open "$(outlook-cli drafts url --id AAMkAG... | jq -r .data.owaUrl)"
 outlook-cli drafts send --id AAMkAG...
+
+# One series, not many single events: weekdays at noon, Dec 21 to Dec 31, with Dec 25 removed
+outlook-cli calendar create --subject "Standup" --start 2026-12-21T12:00:00 --end 2026-12-21T12:30:00 --tz America/Chicago \
+  --attendees "a@example.test" --recurrence weekly --recurrence-days monday,tuesday,wednesday,thursday,friday --recurrence-until 2026-12-31
+outlook-cli calendar occurrences SERIES_ID --from 2026-12-21 --to 2026-12-31   # find the Dec 25 occurrence id
+outlook-cli calendar delete --id OCCURRENCE_ID                                 # cancels Dec 25 only (a cancellation mail for that day goes to attendees)
 ```
 
 ## Attachments
